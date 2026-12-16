@@ -1,0 +1,467 @@
+'use strict';
+/* MeusAgentes IA — backend (Railway)
+   Fluxo: cadastro (apelido+senha) -> conta PENDENTE -> Mercado Pago -> webhook aprovado
+          -> conta ATIVA + código de afiliado + 50 coins de bônus + 10 coins para quem indicou.
+   Coins aparecem na hora, mas só podem ser sacadas 7 dias depois da compra (garantia). */
+
+const express = require('express');
+const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
+const bcrypt = require('bcryptjs');
+const jwt = require('jsonwebtoken');
+const crypto = require('crypto');
+
+const CFG = {
+  jwt: process.env.JWT_SECRET || '',
+  site: (process.env.SITE_URL || '').replace(/\/$/, ''),
+  mpToken: process.env.MP_ACCESS_TOKEN || '',
+  mpSecret: process.env.MP_WEBHOOK_SECRET || '',
+  mpApi: process.env.MP_API_BASE || 'https://api.mercadopago.com',
+  preco: parseFloat(process.env.PRECO || '19.90'),
+  adminUser: (process.env.ADMIN_USER || '').toLowerCase(),
+  adminPass: process.env.ADMIN_PASS || '',
+  bonus: 50,
+  comissao: 10,
+  minSaque: 200,
+  garantiaDias: 7,
+  publicUrl: (process.env.PUBLIC_URL || '').replace(/\/$/, ''), // URL deste servidor (para o webhook)
+};
+
+function criarApp(pool) {
+  const app = express();
+  app.set('trust proxy', 1);
+  app.use(helmet());
+  app.use(cors({ origin: CFG.site ? [CFG.site, CFG.site.replace('://www.', '://')] : true }));
+  app.use(express.json({ limit: '20kb' }));
+  require('./feeds')(app, rateLimit);   // dados em tempo real do menu (notícias, clima, economia...)
+
+  const q = (sql, p) => pool.query(sql, p);
+  const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
+    console.error(e);
+    res.status(500).json({ erro: 'Erro interno. Tente novamente.' });
+  });
+  const addDias = (d, n) => new Date(new Date(d).getTime() + n * 864e5);
+  const ipDe = (req) => (req.ip || '').replace('::ffff:', '');
+
+  async function tx(fn) {
+    const c = await pool.connect();
+    try {
+      await c.query('BEGIN');
+      const r = await fn(c);
+      await c.query('COMMIT');
+      return r;
+    } catch (e) {
+      try { await c.query('ROLLBACK'); } catch (_) {}
+      throw e;
+    } finally { c.release(); }
+  }
+  async function log(quem, acao) { await q('INSERT INTO logs(quem,acao) VALUES($1,$2)', [quem, acao]); }
+
+  /* ---------- auth ---------- */
+  const tokenMembro = (u) => jwt.sign({ uid: u.id }, CFG.jwt, { expiresIn: '30d' });
+  const tokenAdmin = () => jwt.sign({ admin: true }, CFG.jwt, { expiresIn: '8h' });
+  function authMembro(req, res, next) {
+    try {
+      const t = (req.headers.authorization || '').replace('Bearer ', '');
+      req.uid = jwt.verify(t, CFG.jwt).uid;
+      if (!req.uid) throw 0;
+      next();
+    } catch (_) { res.status(401).json({ erro: 'Sessão expirada. Entre novamente.' }); }
+  }
+  function authAdmin(req, res, next) {
+    try {
+      const t = (req.headers.authorization || '').replace('Bearer ', '');
+      if (!jwt.verify(t, CFG.jwt).admin) throw 0;
+      next();
+    } catch (_) { res.status(401).json({ erro: 'Não autorizado.' }); }
+  }
+  const seguro = (a, b) => {
+    const x = Buffer.from(String(a)), y = Buffer.from(String(b));
+    return x.length === y.length && crypto.timingSafeEqual(x, y);
+  };
+  const limiteLogin = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas tentativas. Aguarde alguns minutos.' } });
+  const limiteCadastro = rateLimit({ windowMs: 60 * 60 * 1000, max: 15, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas tentativas. Tente mais tarde.' } });
+
+  /* ---------- carteira ---------- */
+  async function saldo(userId) {
+    const r = await q('SELECT delta, liberado_em FROM ledger WHERE user_id=$1', [userId]);
+    const agora = Date.now();
+    let total = 0, liberado = 0;
+    r.rows.forEach((l) => { total += l.delta; if (new Date(l.liberado_em).getTime() <= agora) liberado += l.delta; });
+    return { total, liberado };
+  }
+
+  /* ---------- Mercado Pago ---------- */
+  async function mp(path, opts) {
+    const r = await fetch(CFG.mpApi + path, Object.assign({ headers: { Authorization: 'Bearer ' + CFG.mpToken, 'Content-Type': 'application/json' } }, opts));
+    if (!r.ok) throw new Error('Mercado Pago ' + r.status + ' ' + (await r.text()).slice(0, 200));
+    return r.json();
+  }
+  async function criarCheckout(user) {
+    const pref = await mp('/checkout/preferences', {
+      method: 'POST',
+      body: JSON.stringify({
+        items: [{ title: 'MeusAgentes IA — Acesso vitalício', quantity: 1, currency_id: 'BRL', unit_price: CFG.preco }],
+        external_reference: String(user.id),
+        back_urls: { success: CFG.site + '/ma_membro.html?pago=1', pending: CFG.site + '/ma_membro.html?pago=pendente', failure: CFG.site + '/?pagamento=falhou' },
+        auto_return: 'approved',
+        notification_url: CFG.publicUrl ? CFG.publicUrl + '/webhook/mercadopago' : undefined,
+        statement_descriptor: 'MEUSAGENTESIA',
+      }),
+    });
+    return pref.init_point;
+  }
+
+  function gerarCodigo() {
+    const al = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+    let s = 'MA';
+    for (let i = 0; i < 6; i++) s += al[crypto.randomInt(al.length)];
+    return s;
+  }
+
+  /* Ativa a conta depois do pagamento aprovado. Idempotente: o mesmo pagamento nunca é processado 2x. */
+  async function ativar(userId, mpPaymentId, valor, email) {
+    return tx(async (c) => {
+      const dup = await c.query('SELECT id FROM payments WHERE mp_payment_id=$1', [String(mpPaymentId)]);
+      if (dup.rows.length) return { duplicado: true };
+      const u = (await c.query('SELECT * FROM users WHERE id=$1', [userId])).rows[0];
+      if (!u) return { erro: 'usuario' };
+      let codigo = u.codigo;
+      if (!codigo) {
+        for (let i = 0; i < 10; i++) {
+          const cand = gerarCodigo();
+          if (!(await c.query('SELECT 1 FROM users WHERE codigo=$1', [cand])).rows.length) { codigo = cand; break; }
+        }
+      }
+      const agora = new Date();
+      let refCodigo = null, refId = null;
+      if (u.referrer_id) {
+        const r = (await c.query('SELECT id, codigo, status FROM users WHERE id=$1', [u.referrer_id])).rows[0];
+        if (r && r.status === 'ativo' && r.id !== u.id) { refId = r.id; refCodigo = r.codigo; }
+      }
+      const pay = (await c.query(
+        'INSERT INTO payments(mp_payment_id,user_id,valor,status,ref_codigo) VALUES($1,$2,$3,$4,$5) RETURNING id',
+        [String(mpPaymentId), userId, valor, 'aprovado', refCodigo])).rows[0];
+      if (u.status === 'pendente') {
+        await c.query('UPDATE users SET status=$1, codigo=$2, ativado_em=$3, email=COALESCE($4,email) WHERE id=$5', ['ativo', codigo, agora, email || null, userId]);
+        await c.query('INSERT INTO ledger(user_id,delta,tipo,payment_id,motivo,liberado_em) VALUES($1,$2,$3,$4,$5,$6)', [userId, CFG.bonus, 'bonus', pay.id, 'Bônus de boas-vindas', agora]);
+      }
+      if (refId) {
+        await c.query('INSERT INTO ledger(user_id,delta,tipo,payment_id,motivo,liberado_em) VALUES($1,$2,$3,$4,$5,$6)',
+          [refId, CFG.comissao, 'indicacao', pay.id, 'Indicação de ' + u.apelido, addDias(agora, CFG.garantiaDias)]);
+      }
+      return { ok: true, paymentId: pay.id };
+    });
+  }
+
+  /* Estorno / chargeback: cancela a comissão do afiliado (mantendo a mesma data de liberação). */
+  async function estornar(mpPaymentId) {
+    return tx(async (c) => {
+      const p = (await c.query('SELECT * FROM payments WHERE mp_payment_id=$1', [String(mpPaymentId)])).rows[0];
+      if (!p || p.status === 'estornado') return { nada: true };
+      await c.query('UPDATE payments SET status=$1, estornado_em=$2 WHERE id=$3', ['estornado', new Date(), p.id]);
+      const cred = (await c.query('SELECT * FROM ledger WHERE payment_id=$1 AND tipo=$2', [p.id, 'indicacao'])).rows[0];
+      if (cred) {
+        await c.query('INSERT INTO ledger(user_id,delta,tipo,payment_id,motivo,liberado_em) VALUES($1,$2,$3,$4,$5,$6)',
+          [cred.user_id, -cred.delta, 'estorno', p.id, 'Compra estornada', cred.liberado_em]);
+      }
+      return { ok: true };
+    });
+  }
+
+  async function processarPagamento(mpPaymentId) {
+    const pg = await mp('/v1/payments/' + encodeURIComponent(mpPaymentId));
+    const userId = parseInt(pg.external_reference, 10);
+    if (!userId) return;
+    if (pg.status === 'approved') {
+      if (Number(pg.transaction_amount) + 0.001 < CFG.preco) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
+      const r = await ativar(userId, pg.id, Number(pg.transaction_amount), pg.payer && pg.payer.email);
+      if (r.ok) await log('sistema', 'Pagamento aprovado: conta #' + userId + ' ativada');
+    } else if (pg.status === 'refunded' || pg.status === 'charged_back') {
+      const r = await estornar(pg.id);
+      if (r.ok) await log('sistema', 'Pagamento ' + pg.id + ' estornado');
+    }
+  }
+
+  /* =================== ROTAS PÚBLICAS =================== */
+  app.get('/', (_req, res) => res.json({ ok: true }));
+
+  // Últimas ativações REAIS (só apelido público) — alimenta os avisos "fulano entrou" do site
+  let _recentes = { t: 0, dados: [] };
+  app.get('/recentes', wrap(async (_req, res) => {
+    if (Date.now() - _recentes.t > 15000) {
+      const r = await q(
+        "SELECT apelido, (referrer_id IS NOT NULL) AS via_afiliado, ativado_em FROM users WHERE status='ativo' AND ativado_em IS NOT NULL AND ativado_em > now() - interval '48 hours' ORDER BY ativado_em DESC LIMIT 8");
+      _recentes = { t: Date.now(), dados: r.rows.map(x => ({ nome: String(x.apelido).slice(0, 20), afiliado: !!x.via_afiliado, em: x.ativado_em })) };
+    }
+    res.set('Cache-Control', 'public, max-age=10');
+    res.json(_recentes.dados);
+  }));
+
+  app.post('/visita', wrap(async (req, res) => {
+    const c = String((req.body && req.body.ref) || '').toUpperCase().slice(0, 12);
+    if (/^[A-Z0-9]{4,12}$/.test(c)) await q('INSERT INTO visitas(codigo) VALUES($1)', [c]);
+    res.json({ ok: true });
+  }));
+
+  app.post('/cadastro', limiteCadastro, wrap(async (req, res) => {
+    const b = req.body || {};
+    const apelido = String(b.apelido || '').trim();
+    const senha = String(b.senha || '');
+    if (!/^[A-Za-z0-9_.\-À-ÿ]{3,20}$/.test(apelido)) return res.status(400).json({ erro: 'Apelido: 3 a 20 letras, números, ponto, traço ou _ (sem espaços).' });
+    if (senha.length < 6 || senha.length > 72) return res.status(400).json({ erro: 'A senha precisa ter pelo menos 6 caracteres.' });
+    const tel = String(b.tel_fim || '').replace(/\D/g, '');
+    if (!/^\d{4}$/.test(tel)) return res.status(400).json({ erro: 'Informe os 4 últimos números do seu celular.' });
+    const al = apelido.toLowerCase();
+    const hash = await bcrypt.hash(senha, 10);
+    let refId = null;
+    const ref = String(b.ref || '').toUpperCase().trim();
+    if (/^[A-Z0-9]{4,12}$/.test(ref)) {
+      const r = await q("SELECT id FROM users WHERE codigo=$1 AND status='ativo'", [ref]);
+      if (r.rows.length) refId = r.rows[0].id;
+    }
+    let user;
+    const ex = (await q('SELECT * FROM users WHERE apelido_lower=$1', [al])).rows[0];
+    if (ex) {
+      // Conta pendente (não pagou ainda): se a senha confere, permite tentar pagar de novo.
+      if (ex.status === 'pendente' && (await bcrypt.compare(senha, ex.senha_hash))) { user = ex; await q('UPDATE users SET tel_fim=$1 WHERE id=$2', [tel, ex.id]); }
+      else return res.status(409).json({ erro: 'Este apelido já está em uso. Escolha outro.' });
+    } else {
+      user = (await q('INSERT INTO users(apelido,apelido_lower,senha_hash,referrer_id,ip,tel_fim) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [apelido, al, hash, refId, ipDe(req), tel])).rows[0];
+    }
+    const url = await criarCheckout(user);
+    res.json({ url });
+  }));
+
+  app.post('/login', limiteLogin, wrap(async (req, res) => {
+    const b = req.body || {};
+    const u = (await q('SELECT * FROM users WHERE apelido_lower=$1', [String(b.apelido || '').trim().toLowerCase()])).rows[0];
+    if (!u || !(await bcrypt.compare(String(b.senha || ''), u.senha_hash))) return res.status(401).json({ erro: 'Apelido ou senha inválidos.' });
+    if (u.status === 'bloqueado') return res.status(403).json({ erro: 'Conta bloqueada. Fale com o suporte.' });
+    if (u.status === 'pendente') return res.status(402).json({ erro: 'Pagamento ainda não confirmado. Se você já pagou, aguarde alguns minutos.', pendente: true });
+    res.json({ token: tokenMembro(u) });
+  }));
+
+  app.post('/webhook/mercadopago', wrap(async (req, res) => {
+    // 1) valida a assinatura do Mercado Pago (se a chave secreta estiver configurada)
+    if (CFG.mpSecret) {
+      const sig = String(req.headers['x-signature'] || '');
+      const ts = (sig.match(/ts=([^,]+)/) || [])[1];
+      const v1 = (sig.match(/v1=([^,]+)/) || [])[1];
+      const dataId = String((req.query['data.id'] || (req.body && req.body.data && req.body.data.id) || '')).toLowerCase();
+      const manifest = 'id:' + dataId + ';request-id:' + (req.headers['x-request-id'] || '') + ';ts:' + ts + ';';
+      const esperado = crypto.createHmac('sha256', CFG.mpSecret).update(manifest).digest('hex');
+      if (!ts || !v1 || !seguro(esperado, v1)) return res.status(401).json({ erro: 'assinatura inválida' });
+    }
+    const tipo = (req.body && req.body.type) || req.query.type || req.query.topic;
+    const id = (req.body && req.body.data && req.body.data.id) || req.query['data.id'] || req.query.id;
+    res.status(200).json({ ok: true }); // responde rápido; o Mercado Pago reenvia se falhar
+    if (tipo === 'payment' && id) {
+      // 2) nunca confia no corpo do aviso: consulta o pagamento direto na API do Mercado Pago
+      try { await processarPagamento(id); } catch (e) { console.error('webhook', e.message); }
+    }
+  }));
+
+  /* =================== ÁREA DO MEMBRO =================== */
+  app.get('/me', authMembro, wrap(async (req, res) => {
+    const u = (await q('SELECT * FROM users WHERE id=$1', [req.uid])).rows[0];
+    if (!u || u.status !== 'ativo') return res.status(403).json({ erro: 'Conta sem acesso.' });
+    const s = await saldo(u.id);
+    const ind = (await q(
+      `SELECT u.apelido, u.status AS ustatus, p.status AS pstatus, p.criado_em AS pago_em, l.liberado_em
+         FROM users u
+         LEFT JOIN payments p ON p.user_id=u.id
+         LEFT JOIN ledger l ON l.payment_id=p.id AND l.tipo='indicacao' AND l.user_id=$1
+        WHERE u.referrer_id=$1 ORDER BY u.criado_em DESC`, [u.id])).rows;
+    const sq = (await q('SELECT * FROM saques WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
+    const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
+    const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
+    res.json({
+      apelido: u.apelido, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/ma_divulga.html?ref=' + u.codigo,
+      coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
+      indicacoes: ind.map((i) => ({
+        nome: i.apelido,
+        status: i.pstatus === 'aprovado' ? 'confirmada' : i.pstatus === 'estornado' ? 'cancelada' : 'pendente',
+        liberado_em: i.liberado_em || null,
+      })),
+      saques: sq.map((x) => ({ id: x.id, coins: x.coins, status: x.status, data: x.criado_em })),
+      aviso: av ? av.texto : '',
+      chamados: ch.map((x) => ({ id: x.id, categoria: x.categoria, texto: x.texto, status: x.status, resposta: x.resposta, data: x.criado_em })),
+    });
+  }));
+
+  // Aviso por e-mail ao SAC (opcional: precisa de RESEND_API_KEY; sem ela, apenas segue sem enviar)
+  function avisarSac(assunto, texto) {
+    if (!process.env.RESEND_API_KEY) return;
+    fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: process.env.MAIL_FROM || 'MeusAgentes IA <onboarding@resend.dev>', to: [process.env.SAC_EMAIL || 'sac@meusagentesia.com.br'], subject: assunto, text: texto })
+    }).catch(() => {});
+  }
+
+  app.post('/resgate', authMembro, wrap(async (req, res) => {
+    const pix = String((req.body && req.body.pix) || '').trim().slice(0, 120);
+    if (pix.length < 5) return res.status(400).json({ erro: 'Informe sua chave Pix.' });
+    const r = await tx(async (c) => {
+      const u = (await c.query('SELECT * FROM users WHERE id=$1', [req.uid])).rows[0];
+      if (!u || u.status !== 'ativo') return { erro: 'Conta sem acesso.' };
+      const pend = await c.query("SELECT 1 FROM saques WHERE user_id=$1 AND status='pendente'", [u.id]);
+      if (pend.rows.length) return { erro: 'Você já tem um resgate em análise.' };
+      const l = (await c.query('SELECT delta, liberado_em FROM ledger WHERE user_id=$1', [u.id])).rows;
+      let lib = 0; const agora = Date.now();
+      l.forEach((x) => { if (new Date(x.liberado_em).getTime() <= agora) lib += x.delta; });
+      if (lib < CFG.minSaque) return { erro: 'Você precisa de ' + CFG.minSaque + ' MA Coins liberados para solicitar o resgate.' };
+      await c.query('UPDATE users SET pix=$1 WHERE id=$2', [pix, u.id]);
+      const sq = (await c.query('INSERT INTO saques(user_id,coins,pix) VALUES($1,$2,$3) RETURNING id', [u.id, lib, pix])).rows[0];
+      await c.query('INSERT INTO ledger(user_id,delta,tipo,motivo) VALUES($1,$2,$3,$4)', [u.id, -lib, 'saque', 'Resgate #' + sq.id]);
+      // A carteira recomeça na hora com o bônus de 50 MA Coins.
+      await c.query('INSERT INTO ledger(user_id,delta,tipo,motivo) VALUES($1,$2,$3,$4)', [u.id, CFG.bonus, 'bonus', 'Bônus renovado ao solicitar o resgate #' + sq.id]);
+      return { ok: true, id: sq.id, coins: lib, apelido: u.apelido };
+    });
+    if (r.erro) return res.status(400).json(r);
+    avisarSac('Novo pedido de resgate #' + r.id, 'Membro: ' + r.apelido + '\nValor: R$ ' + r.coins + ',00 (' + r.coins + ' MA Coins)\nChave Pix: ' + pix + '\n\nPague pelo painel admin e marque como PAGO.');
+    res.json({ ok: true, id: r.id, coins: r.coins });
+  }));
+
+  app.post('/chamados', authMembro, wrap(async (req, res) => {
+    const cats = ['🔧 Serviço com problema', '🤝 Afiliados', '🐢 Site lento', '🔑 Problema com acesso', '💳 Dúvida sobre pagamento', '💡 Sugestão', '❓ Outros'];
+    const cat = String((req.body && req.body.categoria) || '');
+    const texto = String((req.body && req.body.texto) || '').trim().slice(0, 1500);
+    if (!cats.includes(cat) || texto.length < 5) return res.status(400).json({ erro: 'Escolha o assunto e escreva a mensagem.' });
+    await q('INSERT INTO chamados(user_id,categoria,texto) VALUES($1,$2,$3)', [req.uid, cat, texto]);
+    res.json({ ok: true });
+  }));
+
+  /* =================== ADMIN =================== */
+  app.post('/admin/login', limiteLogin, wrap(async (req, res) => {
+    const b = req.body || {};
+    const okU = seguro(String(b.login || '').trim().toLowerCase(), CFG.adminUser);
+    const okP = seguro(String(b.senha || ''), CFG.adminPass);
+    if (!CFG.adminUser || !CFG.adminPass || !okU || !okP) return res.status(401).json({ erro: 'Login ou senha inválidos.' });
+    res.json({ token: tokenAdmin() });
+  }));
+
+  app.get('/admin/dados', authAdmin, wrap(async (_req, res) => {
+    const users = (await q("SELECT * FROM users WHERE status<>'pendente' ORDER BY id")).rows;
+    const todos = (await q('SELECT * FROM users')).rows;
+    const porId = {}; todos.forEach((u) => { porId[u.id] = u; });
+    const led = (await q('SELECT user_id, delta FROM ledger')).rows;
+    const coins = {}; led.forEach((l) => { coins[l.user_id] = (coins[l.user_id] || 0) + l.delta; });
+    const pays = (await q('SELECT * FROM payments ORDER BY criado_em DESC')).rows;
+    const payDe = {}; pays.forEach((p) => { payDe[p.user_id] = p; });
+    const membros = users.map((u) => ({
+      id: u.id, nome: u.apelido, email: u.email || '', codigo: u.codigo, criado_em: u.ativado_em || u.criado_em,
+      coins: coins[u.id] || 0, bloqueado: u.status === 'bloqueado', pix: u.pix || '', tel_fim: u.tel_fim || '',
+      indicacoes: todos.filter((x) => x.referrer_id === u.id).map((x) => {
+        const p = payDe[x.id];
+        return { nome: x.apelido, data: x.criado_em, ip: x.ip || '', status: p ? (p.status === 'aprovado' ? 'confirmada' : 'cancelada') : 'pendente' };
+      }),
+    }));
+    const vendas = pays.map((p) => ({
+      id: p.id, membro: (porId[p.user_id] || {}).apelido || '?', email: (porId[p.user_id] || {}).email || '',
+      data: p.criado_em, valor: Number(p.valor), status: p.status === 'aprovado' ? 'aprovado' : 'estornado', ref: p.ref_codigo || '',
+    }));
+    const sq = (await q('SELECT * FROM saques ORDER BY criado_em DESC')).rows;
+    const saques = sq.map((s) => ({
+      id: s.id, membro: (porId[s.user_id] || {}).apelido || '?', pix: s.pix, coins: s.coins, data: s.criado_em,
+      status: s.status, pago_em: s.pago_em, zerado: true,
+    }));
+    const ch = (await q('SELECT * FROM chamados ORDER BY criado_em DESC')).rows;
+    const chamados = ch.map((c) => ({
+      id: c.id, membro: (porId[c.user_id] || {}).apelido || '?', categoria: c.categoria, texto: c.texto, data: c.criado_em,
+      status: c.status, resposta: c.resposta, respondido_em: c.respondido_em,
+    }));
+    const vis = (await q('SELECT codigo, COUNT(*) AS n FROM visitas GROUP BY codigo')).rows;
+    const visMap = {}; vis.forEach((v) => { visMap[v.codigo] = Number(v.n); });
+    const cliques = users.filter((u) => u.codigo).map((u) => ({
+      codigo: u.codigo, nome: u.apelido, visitas: visMap[u.codigo] || 0,
+      vendas: pays.filter((p) => p.ref_codigo === u.codigo && p.status === 'aprovado').length,
+    }));
+    const lg = (await q('SELECT * FROM logs ORDER BY id DESC LIMIT 300')).rows;
+    res.json({ membros, vendas, saques, chamados, cliques, logs: lg.map((l) => ({ data: l.criado_em, quem: l.quem, acao: l.acao })) });
+  }));
+
+  app.post('/admin/acao', authAdmin, wrap(async (req, res) => {
+    const b = req.body || {};
+    const nota = async (t) => log('admin', t);
+    switch (b.tipo) {
+      case 'zerar_coins': case 'exportar_csv': case 'reenviar_acesso': break; // o resgate já debita as coins ao ser pedido
+      case 'pagar_saque': {
+        const r = await q("UPDATE saques SET status='pago', pago_em=$1 WHERE id=$2 AND status='pendente' RETURNING id", [new Date(), b.id]);
+        await nota('Saque #' + b.id + (r.rows.length ? ' pago' : ' (já estava processado)')); break;
+      }
+      case 'recusar_saque': {
+        const s = (await q("SELECT * FROM saques WHERE id=$1 AND status='pendente'", [b.id])).rows[0];
+        if (s) {
+          await tx(async (c) => {
+            await c.query("UPDATE saques SET status='recusado', motivo=$1 WHERE id=$2", [String(b.motivo || '').slice(0, 200), s.id]);
+            await c.query('INSERT INTO ledger(user_id,delta,tipo,motivo) VALUES($1,$2,$3,$4)', [s.user_id, s.coins - CFG.bonus, 'ajuste', 'Resgate #' + s.id + ' recusado (bônus de renovação desfeito)']);
+          });
+          await nota('Saque #' + s.id + ' recusado');
+        } break;
+      }
+      case 'ajustar_coins': {
+        const n = parseInt(b.valor, 10);
+        if (!n || !b.motivo) return res.status(400).json({ erro: 'valor e motivo' });
+        await q('INSERT INTO ledger(user_id,delta,tipo,motivo) VALUES($1,$2,$3,$4)', [b.id, n, 'ajuste', String(b.motivo).slice(0, 200)]);
+        await nota('Coins do membro #' + b.id + ' ' + n + ' (' + b.motivo + ')'); break;
+      }
+      case 'bloquear':
+        await q('UPDATE users SET status=$1 WHERE id=$2', [b.valor ? 'bloqueado' : 'ativo', b.id]);
+        await nota('Membro #' + b.id + (b.valor ? ' bloqueado' : ' desbloqueado')); break;
+      case 'trocar_apelido': {
+        const novo = String(b.apelido || '').trim();
+        if (!/^[A-Za-z0-9_.\-À-ÿ]{3,20}$/.test(novo)) return res.status(400).json({ erro: 'apelido inválido' });
+        const dup = await q('SELECT 1 FROM users WHERE apelido_lower=$1 AND id<>$2', [novo.toLowerCase(), b.id]);
+        if (dup.rows.length) return res.status(409).json({ erro: 'apelido em uso' });
+        await q('UPDATE users SET apelido=$1, apelido_lower=$2 WHERE id=$3', [novo, novo.toLowerCase(), b.id]);
+        await nota('Apelido do membro #' + b.id + ' alterado'); break;
+      }
+      case 'redefinir_senha': {
+        // Gera uma senha provisória. O admin deve repassá-la ao membro por canal seguro (ex.: WhatsApp).
+        const prov = crypto.randomBytes(4).toString('hex');
+        await q('UPDATE users SET senha_hash=$1 WHERE id=$2', [await bcrypt.hash(prov, 10), b.id]);
+        await nota('Senha provisória gerada para o membro #' + b.id);
+        return res.json({ ok: true, senhaProvisoria: prov });
+      }
+      case 'estornar_venda': {
+        const p = (await q('SELECT mp_payment_id FROM payments WHERE id=$1', [b.id])).rows[0];
+        if (p) await estornar(p.mp_payment_id);
+        await nota('Venda #' + b.id + ' estornada manualmente'); break;
+      }
+      case 'cancelar_indicacao': {
+        const r = (await q(
+          `SELECT p.mp_payment_id FROM users u JOIN payments p ON p.user_id=u.id
+            WHERE u.referrer_id=$1 AND p.status='aprovado' ORDER BY p.criado_em DESC LIMIT 1`, [b.id])).rows[0];
+        if (r) await estornar(r.mp_payment_id);
+        await nota('Indicação do membro #' + b.id + ' cancelada'); break;
+      }
+      case 'aviso_geral':
+        await q('INSERT INTO avisos(texto) VALUES($1)', [String(b.texto || '').slice(0, 500)]);
+        await nota('Aviso geral enviado'); break;
+      case 'responder_chamado':
+        await q("UPDATE chamados SET resposta=$1, status='respondido', respondido_em=$2 WHERE id=$3", [String(b.resposta || '').slice(0, 1500), new Date(), b.id]);
+        await nota('Chamado #' + b.id + ' respondido'); break;
+      default: return res.status(400).json({ erro: 'ação desconhecida' });
+    }
+    res.json({ ok: true });
+  }));
+
+  return { app, _t: { ativar, estornar, saldo, processarPagamento } };
+}
+
+module.exports = { criarApp, CFG };
+
+if (require.main === module) {
+  const { Pool } = require('pg');
+  const fs = require('fs');
+  if (!CFG.jwt || CFG.jwt.length < 16) { console.error('Defina JWT_SECRET (texto longo e aleatório).'); process.exit(1); }
+  const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL && !/localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
+  pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8')).then(() => {
+    const { app } = criarApp(pool);
+    const port = process.env.PORT || 3000;
+    app.listen(port, () => console.log('MeusAgentes backend na porta ' + port));
+  }).catch((e) => { console.error('Falha ao iniciar:', e); process.exit(1); });
+}
