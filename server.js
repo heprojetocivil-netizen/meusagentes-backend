@@ -17,6 +17,7 @@ const CFG = {
   site: (process.env.SITE_URL || '').replace(/\/$/, ''),
   mpToken: process.env.MP_ACCESS_TOKEN || '',
   mpSecret: process.env.MP_WEBHOOK_SECRET || '',
+  mpModo: (process.env.MP_MODE || 'orders').toLowerCase(),
   mpApi: process.env.MP_API_BASE || 'https://api.mercadopago.com',
   preco: parseFloat(process.env.PRECO || '19.90'),
   adminUser: (process.env.ADMIN_USER || '').toLowerCase(),
@@ -99,6 +100,28 @@ function criarApp(pool) {
     return r.json();
   }
   async function criarCheckout(user) {
+    if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user);
+    // API de Orders (Checkout Pro). O aviso de pagamento é configurado no painel do Mercado Pago (Webhooks → evento "Order").
+    const preco = CFG.preco.toFixed(2);
+    const body = {
+      type: 'online',
+      processing_mode: 'manual',
+      total_amount: preco,
+      external_reference: String(user.id),
+      payer: { email: user.email || ('cliente' + user.id + '@meusagentesia.com.br') },
+      items: [{ title: 'MeusAgentes IA — Acesso vitalício', unit_price: preco, quantity: 1, unit_measure: 'unit', total_amount: preco }],
+      config: { online: {
+        success_url: CFG.site + '/ma_membro.html?pago=1',
+        pending_url: CFG.site + '/ma_membro.html?pago=pendente',
+        failure_url: CFG.site + '/?pagamento=falhou',
+        auto_return: 'approved',
+      } },
+    };
+    const o = await mp('/v1/orders', { method: 'POST', headers: { Authorization: 'Bearer ' + CFG.mpToken, 'Content-Type': 'application/json', 'X-Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify(body) });
+    if (!o.checkout_url) throw new Error('Mercado Pago: resposta sem checkout_url');
+    return o.checkout_url;
+  }
+  async function criarCheckoutPreferences(user) {
     const pref = await mp('/checkout/preferences', {
       method: 'POST',
       body: JSON.stringify({
@@ -184,6 +207,30 @@ function criarApp(pool) {
     }
   }
 
+  // Pedido (API de Orders): confirma direto na API do Mercado Pago, nunca pelo corpo do aviso.
+  async function processarPedido(orderId) {
+    const o = await mp('/v1/orders/' + encodeURIComponent(orderId));
+    const userId = parseInt(o.external_reference, 10);
+    if (!userId) return;
+    const t = o.transactions || {};
+    const pags = t.payments || [];
+    const pag = pags.find((p) => p.status === 'processed') || pags[0];
+    const chave = String((pag && pag.id) || o.id);
+    const refund = (t.refunds || []).some((r) => r.status === 'processed') || (t.chargebacks || []).length > 0;
+    if (refund) {
+      const r = await estornar(chave);
+      if (r.ok) await log('sistema', 'Pedido ' + o.id + ' estornado');
+      return;
+    }
+    if (o.status === 'processed' && pag && pag.status === 'processed') {
+      const pago = Number(pag.paid_amount || pag.amount || o.total_paid_amount || 0);
+      if (pago + 0.001 < CFG.preco) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
+      const email = o.payer && o.payer.email && !/@meusagentesia\.com\.br$/i.test(o.payer.email) ? o.payer.email : null;
+      const r = await ativar(userId, chave, pago, email);
+      if (r.ok) await log('sistema', 'Pedido aprovado: conta #' + userId + ' ativada');
+    }
+  }
+
   /* =================== ROTAS PÚBLICAS =================== */
   app.get('/', (_req, res) => res.json({ ok: true }));
 
@@ -257,7 +304,9 @@ function criarApp(pool) {
     const tipo = (req.body && req.body.type) || req.query.type || req.query.topic;
     const id = (req.body && req.body.data && req.body.data.id) || req.query['data.id'] || req.query.id;
     res.status(200).json({ ok: true }); // responde rápido; o Mercado Pago reenvia se falhar
-    if (tipo === 'payment' && id) {
+    if (tipo === 'order' && id) {
+      try { await processarPedido(id); } catch (e) { console.error('webhook order', e.message); }
+    } else if (tipo === 'payment' && id) {
       // 2) nunca confia no corpo do aviso: consulta o pagamento direto na API do Mercado Pago
       try { await processarPagamento(id); } catch (e) { console.error('webhook', e.message); }
     }
