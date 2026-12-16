@@ -429,7 +429,9 @@ function criarApp(pool) {
       vendas: pays.filter((p) => p.ref_codigo === u.codigo && p.status === 'aprovado').length,
     }));
     const lg = (await q('SELECT * FROM logs ORDER BY id DESC LIMIT 300')).rows;
-    res.json({ membros, vendas, saques, chamados, cliques, logs: lg.map((l) => ({ data: l.criado_em, quem: l.quem, acao: l.acao })) });
+    const pendentes = todos.filter((u) => u.status === 'pendente').sort((a, b) => new Date(b.criado_em) - new Date(a.criado_em)).slice(0, 300)
+      .map((u) => ({ nome: u.apelido, tel_fim: u.tel_fim || '', data: u.criado_em, via: u.referrer_id ? ((porId[u.referrer_id] || {}).apelido || '') : '' }));
+    res.json({ membros, pendentes, vendas, saques, chamados, cliques, logs: lg.map((l) => ({ data: l.criado_em, quem: l.quem, acao: l.acao })) });
   }));
 
   app.post('/admin/acao', authAdmin, wrap(async (req, res) => {
