@@ -4,7 +4,7 @@
 // GET /cidades?q=belo  (busca de cidades para tempo/previsão)
 // Tudo com cache em memória: o servidor busca de tempos em tempos
 // e entrega o mesmo resultado para todos os membros.
-// Variáveis opcionais: BRAPI_TOKEN, TMDB_KEY, ANTHROPIC_API_KEY
+// Variáveis opcionais: BRAPI_TOKEN, TMDB_KEY, GROQ_API_KEY (ou ANTHROPIC_API_KEY)
 // ============================================================
 'use strict';
 
@@ -419,8 +419,18 @@ const SIGNOS = ['aries', 'touro', 'gemeos', 'cancer', 'leao', 'virgem', 'libra',
 const NOME_SIGNO = { aries: 'Áries', touro: 'Touro', gemeos: 'Gêmeos', cancer: 'Câncer', leao: 'Leão', virgem: 'Virgem', libra: 'Libra', escorpiao: 'Escorpião', sagitario: 'Sagitário', capricornio: 'Capricórnio', aquario: 'Aquário', peixes: 'Peixes' };
 const hojeBR = () => new Date(Date.now() - 3 * 3600 * 1000).toISOString().slice(0, 10);
 async function ia(prompt, maxTokens = 500) {
+  // Prefere a Groq (grátis, compatível com OpenAI); se não houver chave, usa a Anthropic.
+  const g = process.env.GROQ_API_KEY;
+  if (g) {
+    const j = await getJSON('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + g, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', max_tokens: maxTokens, temperature: 0.8, messages: [{ role: 'user', content: prompt }] })
+    }, 30000);
+    return String(((j.choices || [])[0] || {}).message ? j.choices[0].message.content : '').trim();
+  }
   const k = process.env.ANTHROPIC_API_KEY;
-  if (!k) throw Object.assign(new Error('ANTHROPIC_API_KEY ausente'), { semChave: true });
+  if (!k) throw Object.assign(new Error('chave de IA ausente'), { semChave: true });
   const j = await getJSON('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: { 'x-api-key': k, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
@@ -433,7 +443,7 @@ async function handlerIA(secao, item, q) {
   const signo2 = SIGNOS.includes(slug(q.signo2)) ? slug(q.signo2) : '';
   const hoje = hojeBR();
   const regras = ' Escreva em português do Brasil, tom acolhedor e positivo, sem prometer resultados nem dar conselhos médicos, financeiros ou jurídicos. Sem markdown, no máximo 120 palavras. Entretenimento apenas.';
-  const semChave = { blocos: [texto('Este item será ativado assim que a chave de IA (ANTHROPIC_API_KEY) for configurada no servidor.')], fonte: 'IA' };
+  const semChave = { blocos: [texto('Este item será ativado assim que a chave de IA for configurada no servidor.')], fonte: 'IA' };
   try {
     if (secao === 'horoscopo') {
       const periodos = { 'horoscopo-do-dia': ['do dia ' + hoje, hoje], 'horoscopo-semanal': ['da semana que inclui ' + hoje, hoje.slice(0, 8) + 'w' + Math.floor(new Date(hoje).getTime() / 6048e5)], 'horoscopo-mensal': ['do mês ' + hoje.slice(0, 7), hoje.slice(0, 7)] };
