@@ -109,7 +109,7 @@ function criarApp(pool) {
       total_amount: preco,
       external_reference: String(user.id),
       payer: { email: user.email || ('cliente' + user.id + '@meusagentesia.com.br') },
-      items: [{ title: 'MeusAgentes IA — Acesso vitalício', unit_price: preco, quantity: 1, unit_measure: 'unit', total_amount: preco }],
+      items: [{ title: 'MeusAgentes IA — Acesso vitalício', unit_price: preco, quantity: 1 }],
       config: { online: {
         success_url: CFG.site + '/ma_membro.html?pago=1',
         pending_url: CFG.site + '/ma_membro.html?pago=pendente',
