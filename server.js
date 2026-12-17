@@ -352,7 +352,7 @@ function criarApp(pool) {
       })),
       saques: sq.map((x) => ({ id: x.id, coins: x.coins, status: x.status, data: x.criado_em })),
       aviso: av ? av.texto : '',
-      chamados: ch.map((x) => ({ id: x.id, categoria: x.categoria, texto: x.texto, status: x.status, resposta: x.resposta, data: x.criado_em })),
+      chamados: ch.map((x) => ({ id: x.id, categoria: x.categoria, texto: x.texto, status: x.status, resposta: x.resposta, por_ia: !!x.por_ia, data: x.criado_em })),
     });
   }));
 
@@ -390,12 +390,32 @@ function criarApp(pool) {
     res.json({ ok: true, id: r.id, coins: r.coins });
   }));
 
-  app.post('/chamados', authMembro, wrap(async (req, res) => {
+  const limiteChamado = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas mensagens. Tente mais tarde.' } });
+  const SYS_SUPORTE = `Você é a IA de Suporte do MeusAgentes IA. Responda em português do Brasil, simples, curto (máx. 6 linhas), passo a passo, sem markdown.
+FATOS REAIS (use só estes, nunca invente):
+- Acesso vitalício por pagamento único de R$ ${CFG.preco.toFixed(2).replace('.', ',')}, pago pelo Mercado Pago (Pix, cartão ou boleto). Na fatura aparece como MEUSAGENTESIA/Mercado Pago.
+- Login: apelido + senha, na página de membro. A sessão dura 30 dias; depois é só entrar de novo (o acesso não expira).
+- Afiliados: cada membro tem um link único. Cada venda confirmada rende 10 MA Coins (1 coin = R$1), liberados após 7 dias de garantia. A carteira começa com 50 coins. Saque mínimo: 200 coins, pedido na área do membro; depois do pedido a carteira volta a 50. O pagamento é feito por Pix pela equipe em até 2 dias úteis.
+- Telefone Premiado: R$100 por Pix toda semana; sorteio pela Loteria Federal no domingo; o número é os 4 últimos dígitos do telefone; quem ganhar manda "Ganhei!" no WhatsApp (31) 99331-1907 usando o mesmo celular; o telefone precisa estar no nome do dono há 30+ dias.
+- Serviços do menu ao vivo podem demorar ou falhar por instabilidade da fonte; orientar a recarregar a página e tentar de novo em alguns minutos.
+- A Casa dos Agentes de IA estreia em 1º de janeiro de 2027.
+REGRAS: nunca peça telefone completo, senha ou dados de cartão. Não prometa reembolso, prazo ou valor que não esteja acima. Se não souber, ou for caso de cobrança, estorno, conta bloqueada ou problema que sua orientação não resolva, oriente o que for possível e termine a resposta com a palavra [EQUIPE].`;
+  app.post('/chamados', limiteChamado, authMembro, wrap(async (req, res) => {
     const cats = ['🔧 Serviço com problema', '🤝 Afiliados', '🐢 Site lento', '🔑 Problema com acesso', '💳 Dúvida sobre pagamento', '💡 Sugestão', '❓ Outros'];
     const cat = String((req.body && req.body.categoria) || '');
     const texto = String((req.body && req.body.texto) || '').trim().slice(0, 1500);
     if (!cats.includes(cat) || texto.length < 5) return res.status(400).json({ erro: 'Escolha o assunto e escreva a mensagem.' });
-    await q('INSERT INTO chamados(user_id,categoria,texto) VALUES($1,$2,$3)', [req.uid, cat, texto]);
+    const id = (await q('INSERT INTO chamados(user_id,categoria,texto) VALUES($1,$2,$3) RETURNING id', [req.uid, cat, texto])).rows[0].id;
+    // resposta automática da IA (se houver chave configurada); sem chave, fica aguardando a equipe
+    try {
+      let r = await require('./feeds')._iaChat(SYS_SUPORTE, [{ role: 'user', content: 'Assunto: ' + cat + '\nMensagem do membro: ' + texto }]);
+      if (r) {
+        const equipe = /\[EQUIPE\]/i.test(r);
+        r = r.replace(/\[EQUIPE\]/gi, '').trim().slice(0, 1400);
+        if (equipe) r += '\n\nNossa equipe também vai analisar o seu caso e responder por aqui.';
+        await q("UPDATE chamados SET resposta=$1, por_ia=true, status=$2, respondido_em=$3 WHERE id=$4", [r, equipe ? 'aberto' : 'respondido', new Date(), id]);
+      }
+    } catch (e) { console.error('IA suporte:', e.message); }
     res.json({ ok: true });
   }));
 
@@ -509,7 +529,7 @@ function criarApp(pool) {
         await q('INSERT INTO avisos(texto) VALUES($1)', [String(b.texto || '').slice(0, 500)]);
         await nota('Aviso geral enviado'); break;
       case 'responder_chamado':
-        await q("UPDATE chamados SET resposta=$1, status='respondido', respondido_em=$2 WHERE id=$3", [String(b.resposta || '').slice(0, 1500), new Date(), b.id]);
+        await q("UPDATE chamados SET resposta=$1, por_ia=false, status='respondido', respondido_em=$2 WHERE id=$3", [String(b.resposta || '').slice(0, 1500), new Date(), b.id]);
         await nota('Chamado #' + b.id + ' respondido'); break;
       default: return res.status(400).json({ erro: 'ação desconhecida' });
     }

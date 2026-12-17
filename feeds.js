@@ -538,5 +538,25 @@ module.exports = function montarFeeds(app, rateLimit, porteiro) {
     }
   });
 };
+async function iaChat(system, msgs, maxTokens = 450) {
+  const g = process.env.GROQ_API_KEY;
+  if (g) {
+    const j = await getJSON('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + g, 'content-type': 'application/json' },
+      body: JSON.stringify({ model: process.env.GROQ_MODEL || 'llama-3.3-70b-versatile', max_tokens: maxTokens, temperature: 0.3, messages: [{ role: 'system', content: system }].concat(msgs) })
+    }, 30000);
+    return String(((j.choices || [])[0] || {}).message ? j.choices[0].message.content : '').trim();
+  }
+  const k = process.env.ANTHROPIC_API_KEY;
+  if (!k) throw Object.assign(new Error('chave de IA ausente'), { semChave: true });
+  const j = await getJSON('https://api.anthropic.com/v1/messages', {
+    method: 'POST',
+    headers: { 'x-api-key': k, 'anthropic-version': '2023-06-01', 'content-type': 'application/json' },
+    body: JSON.stringify({ model: process.env.IA_MODEL || 'claude-haiku-4-5', max_tokens: maxTokens, system, messages: msgs })
+  }, 30000);
+  return (j.content || []).map(c => c.text || '').join('').trim();
+}
+module.exports._iaChat = iaChat;
 module.exports._slug = slug;
 module.exports._parseRSS = parseRSS;
