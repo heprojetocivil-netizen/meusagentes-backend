@@ -35,9 +35,25 @@ function criarApp(pool) {
   app.use(helmet());
   app.use(cors({ origin: CFG.site ? [CFG.site, CFG.site.replace('://www.', '://')] : true }));
   app.use(express.json({ limit: '20kb' }));
-  require('./feeds')(app, rateLimit);   // dados em tempo real do menu (notícias, clima, economia...)
-
   const q = (sql, p) => pool.query(sql, p);
+  // Porteiro do menu ao vivo: só membros ATIVOS (login válido). Confere o status a cada 60s.
+  const _ok = new Map();
+  async function porteiro(req, res, next) {
+    try {
+      const t = (req.headers.authorization || '').replace('Bearer ', '');
+      const uid = jwt.verify(t, CFG.jwt).uid;
+      if (!uid) throw 0;
+      const c = _ok.get(uid);
+      if (c && Date.now() - c.t < 60000) { if (c.ok) return next(); throw 0; }
+      const r = (await q('SELECT status FROM users WHERE id=$1', [uid])).rows[0];
+      const ok = !!r && r.status === 'ativo';
+      if (_ok.size > 5000) _ok.clear();
+      _ok.set(uid, { t: Date.now(), ok });
+      if (!ok) throw 0;
+      next();
+    } catch (_) { res.status(401).json({ erro: 'Área exclusiva para membros. Entre com seu login.' }); }
+  }
+  require('./feeds')(app, rateLimit, porteiro);   // dados em tempo real do menu (só membros)
   const wrap = (fn) => (req, res) => Promise.resolve(fn(req, res)).catch((e) => {
     console.error(e);
     res.status(500).json({ erro: 'Erro interno. Tente novamente.' });

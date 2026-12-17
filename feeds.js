@@ -506,11 +506,12 @@ async function resolver(secao, item, q) {
   return r;
 }
 
-module.exports = function montarFeeds(app, rateLimit) {
+module.exports = function montarFeeds(app, rateLimit, porteiro) {
+  porteiro = porteiro || ((req, res, next) => next());
   const limite = rateLimit({ windowMs: 60 * 1000, max: parseInt(process.env.FEED_LIMIT || '90', 10), standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas consultas. Aguarde um instante.' } });
   const limiteCidades = rateLimit({ windowMs: 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas buscas. Aguarde um instante.' } });
 
-  app.get('/cidades', limiteCidades, async (req, res) => {
+  app.get('/cidades', porteiro, limiteCidades, async (req, res) => {
     const nome = String(req.query.q || '').trim().slice(0, 60);
     if (nome.length < 2) return res.json({ cidades: [] });
     try {
@@ -519,7 +520,7 @@ module.exports = function montarFeeds(app, rateLimit) {
     } catch (e) { res.status(502).json({ erro: 'Não foi possível buscar a cidade agora.' }); }
   });
 
-  app.get('/feed/:secao/:item', limite, async (req, res) => {
+  app.get('/feed/:secao/:item', porteiro, limite, async (req, res) => {
     if (estourou('pedidos')) return res.status(503).json({ erro: 'O menu está com muitos acessos hoje. Tente novamente mais tarde.' });
     contar('pedidos');
     const secao = slug(req.params.secao), item = slug(req.params.item);
