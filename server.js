@@ -117,7 +117,10 @@ function criarApp(pool) {
     if (Date.now() - _mov.t > 60000) {
       const r = await q(
         "SELECT u.apelido, SUM(l.delta)::int AS coins, MAX(l.criado_em) AS ultima, " +
-        "BOOL_OR(l.delta > 0 AND l.criado_em > now() - interval '3 days') AS sobe " +
+        "BOOL_OR(l.delta > 0 AND l.criado_em > now() - interval '3 days') AS sobe, " +
+        "(SELECT COALESCE(SUM(s.coins),0)::int FROM saques s WHERE s.user_id=u.id AND s.status='pago') AS sacou, " +
+        "(SELECT COUNT(*)::int FROM saques s WHERE s.user_id=u.id AND s.status='pago') AS nsaq, " +
+        "(SELECT COALESCE(SUM(g.delta),0) FROM ledger g WHERE g.user_id=u.id AND g.tipo IN ('indicacao','estorno')) > 0 AS vendeu " +
         "FROM users u JOIN ledger l ON l.user_id=u.id " +
         "WHERE u.status='ativo' AND u.codigo IS NOT NULL " +
         "GROUP BY u.id, u.apelido HAVING SUM(l.delta) > 0 " +
@@ -125,7 +128,10 @@ function criarApp(pool) {
       _mov = { t: Date.now(), itens: r.rows.map((x) => ({
         c: String(x.apelido).slice(0, 30),
         coins: x.coins,
-        up: !!x.sobe
+        up: !!x.sobe,
+        sacou: x.sacou || 0,
+        n: x.nsaq || 0,
+        v: !!x.vendeu
       })) };
     }
     res.json({ itens: _mov.itens.slice(0, 12) });
