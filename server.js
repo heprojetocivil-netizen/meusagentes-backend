@@ -109,6 +109,26 @@ function criarApp(pool) {
     return { total, liberado };
   }
 
+  /* ---------- movimentação anônima dos membros (código mascarado) ---------- */
+  let _mov = { t: 0, itens: [] };
+  // versão pública (home): mesmos dados já mascarados, com limite de acessos e cache
+  const limiteMov = rateLimit({ windowMs: 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false, message: { itens: [] } });
+  app.get('/movimentacao-publica', limiteMov, wrap(async (req, res) => {
+    if (Date.now() - _mov.t > 60000) {
+      const r = await q(
+        "SELECT u.codigo, SUM(l.delta)::int AS coins, MAX(l.criado_em) AS ultima " +
+        "FROM users u JOIN ledger l ON l.user_id=u.id " +
+        "WHERE u.status='ativo' AND u.codigo IS NOT NULL " +
+        "GROUP BY u.id, u.codigo HAVING SUM(l.delta) > 0 " +
+        "ORDER BY MAX(l.criado_em) DESC LIMIT 20");
+      _mov = { t: Date.now(), itens: r.rows.map((x) => ({
+        c: String(x.codigo).slice(0, 2) + '•••••' + String(x.codigo).slice(-2),
+        coins: x.coins
+      })) };
+    }
+    res.json({ itens: _mov.itens.slice(0, 12) });
+  }));
+
   /* ---------- Mercado Pago ---------- */
   async function mp(path, opts) {
     const r = await fetch(CFG.mpApi + path, Object.assign({ headers: { Authorization: 'Bearer ' + CFG.mpToken, 'Content-Type': 'application/json' } }, opts));
