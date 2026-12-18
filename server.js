@@ -116,14 +116,16 @@ function criarApp(pool) {
   app.get('/movimentacao-publica', limiteMov, wrap(async (req, res) => {
     if (Date.now() - _mov.t > 60000) {
       const r = await q(
-        "SELECT u.codigo, SUM(l.delta)::int AS coins, MAX(l.criado_em) AS ultima " +
+        "SELECT u.codigo, SUM(l.delta)::int AS coins, MAX(l.criado_em) AS ultima, " +
+        "BOOL_OR(l.delta > 0 AND l.criado_em > now() - interval '3 days') AS sobe " +
         "FROM users u JOIN ledger l ON l.user_id=u.id " +
         "WHERE u.status='ativo' AND u.codigo IS NOT NULL " +
         "GROUP BY u.id, u.codigo HAVING SUM(l.delta) > 0 " +
         "ORDER BY MAX(l.criado_em) DESC LIMIT 20");
       _mov = { t: Date.now(), itens: r.rows.map((x) => ({
         c: String(x.codigo).slice(0, 2) + '•••••' + String(x.codigo).slice(-2),
-        coins: x.coins
+        coins: x.coins,
+        up: !!x.sobe
       })) };
     }
     res.json({ itens: _mov.itens.slice(0, 12) });
