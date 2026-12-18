@@ -109,21 +109,21 @@ function criarApp(pool) {
     return { total, liberado };
   }
 
-  /* ---------- movimentação anônima dos membros (código mascarado) ---------- */
+  /* ---------- movimentação dos membros (apelido + saldo) ---------- */
   let _mov = { t: 0, itens: [] };
   // versão pública (home): mesmos dados já mascarados, com limite de acessos e cache
   const limiteMov = rateLimit({ windowMs: 60 * 1000, max: 30, standardHeaders: true, legacyHeaders: false, message: { itens: [] } });
   app.get('/movimentacao-publica', limiteMov, wrap(async (req, res) => {
     if (Date.now() - _mov.t > 60000) {
       const r = await q(
-        "SELECT u.codigo, SUM(l.delta)::int AS coins, MAX(l.criado_em) AS ultima, " +
+        "SELECT u.apelido, SUM(l.delta)::int AS coins, MAX(l.criado_em) AS ultima, " +
         "BOOL_OR(l.delta > 0 AND l.criado_em > now() - interval '3 days') AS sobe " +
         "FROM users u JOIN ledger l ON l.user_id=u.id " +
         "WHERE u.status='ativo' AND u.codigo IS NOT NULL " +
-        "GROUP BY u.id, u.codigo HAVING SUM(l.delta) > 0 " +
+        "GROUP BY u.id, u.apelido HAVING SUM(l.delta) > 0 " +
         "ORDER BY MAX(l.criado_em) DESC LIMIT 20");
       _mov = { t: Date.now(), itens: r.rows.map((x) => ({
-        c: String(x.codigo).slice(0, 2) + '•••••' + String(x.codigo).slice(-2),
+        c: String(x.apelido).slice(0, 30),
         coins: x.coins,
         up: !!x.sobe
       })) };
