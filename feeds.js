@@ -159,11 +159,66 @@ function uvTexto(v) { return v == null ? '' : v < 3 ? 'Baixo' : v < 6 ? 'Moderad
 function aqiTexto(v) { return v == null ? '' : v <= 50 ? 'Boa' : v <= 100 ? 'Moderada' : v <= 150 ? 'Ruim p/ sensíveis' : v <= 200 ? 'Ruim' : v <= 300 ? 'Muito ruim' : 'Perigosa'; }
 function ventoTexto(v) { return v < 12 ? 'Fraco' : v < 29 ? 'Moderado' : v < 50 ? 'Forte' : 'Muito forte'; }
 
+
+// ---------- INMET (previsão oficial por município; se falhar, segue só com Open-Meteo) ----------
+const semAcento = t => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+async function codigoIBGE(c) {
+  try {
+    const rev = await comCache('rev:' + c.lat + ',' + c.lon, 30 * 24 * 3600 * 1000, async () => ({ r: await getJSON('https://nominatim.openstreetmap.org/reverse?format=jsonv2&zoom=10&accept-language=pt-BR&lat=' + c.lat + '&lon=' + c.lon) }));
+    const a = (rev.r && rev.r.address) || {};
+    const nome = a.city || a.town || a.municipality || a.village || '';
+    const uf = String(a['ISO3166-2-lvl4'] || '').replace('BR-', '').toUpperCase();
+    if (!nome || uf.length !== 2) return null;
+    const lista = await comCache('ibge:' + uf, 30 * 24 * 3600 * 1000, async () => ({ l: await getJSON('https://servicodados.ibge.gov.br/api/v1/localidades/estados/' + uf + '/municipios') }));
+    const alvo = semAcento(nome);
+    const m = (lista.l || []).find(x => semAcento(x.nome) === alvo);
+    return m ? String(m.id) : null;
+  } catch (e) { return null; }
+}
+function inmetDias(j, id) {
+  const raiz = (j && (j[id] || j[String(id)])) || j || {};
+  const out = {};
+  Object.keys(raiz).forEach(k => {
+    let iso = null, m = k.match(/^\d{4}-\d{2}-\d{2}/);
+    if (m) iso = m[0]; else { m = k.match(/^(\d{2})\/(\d{2})\/(\d{4})/); if (m) iso = m[3] + '-' + m[2] + '-' + m[1]; }
+    if (iso && raiz[k] && typeof raiz[k] === 'object') out[iso] = raiz[k];
+  });
+  return out;
+}
+async function inmetMapa(c) {
+  try {
+    const id = await codigoIBGE(c); if (!id) return null;
+    const r = await comCache('inmet:' + id, 30 * 60 * 1000, async () => ({ j: await getJSON('https://apiprevmet3.inmet.gov.br/previsao/' + id) }));
+    const dias = inmetDias(r.j, id);
+    return Object.keys(dias).length ? dias : null;
+  } catch (e) { return null; }
+}
+function inmetTexto(dia, hoje) {
+  if (!dia) return null;
+  if (dia.resumo) return String(dia.resumo);
+  const h = hoje ? (Number(new Date().toLocaleString('en-GB', { timeZone: 'America/Sao_Paulo', hour: '2-digit', hour12: false })) % 24) : 14;
+  const ordem = h < 12 ? ['manha', 'tarde', 'noite'] : h < 18 ? ['tarde', 'manha', 'noite'] : ['noite', 'tarde', 'manha'];
+  for (const p of ordem) if (dia[p] && dia[p].resumo) return String(dia[p].resumo);
+  return null;
+}
+function inmetEmoji(t) {
+  t = semAcento(t);
+  if (/tempest|trovoad/.test(t)) return '⛈️';
+  if (/chuv|pancada|garoa/.test(t)) return '🌧️';
+  if (/neblina|nevoeiro/.test(t)) return '🌫️';
+  if (/parcial|poucas nuvens|variad/.test(t)) return '🌤️';
+  if (/nublad|encoberto|muitas nuvens/.test(t)) return '☁️';
+  if (/sol|limpo|claro/.test(t)) return '☀️';
+  return '🌤️';
+}
+const hojeISO = () => new Date().toLocaleDateString('en-CA', { timeZone: 'America/Sao_Paulo' });
+
 async function handlerTempo(item, q) {
   const c = coord(q); const { d, ar } = await clima(c); const cur = d.current || {}; const dd = d.daily || {};
   const local = c.cidade || 'sua cidade';
+  const imT = await inmetMapa(c); const txtI = imT ? inmetTexto(imT[hojeISO()], true) : null;
   const cartaoAgora = kpis([
-    { rotulo: local, valor: fmt(cur.temperature_2m, 0) + '°C', sub: wcEmoji(cur.weather_code) + ' ' + wc(cur.weather_code), cor: '' },
+    { rotulo: local, valor: fmt(cur.temperature_2m, 0) + '°C', sub: txtI ? inmetEmoji(txtI) + ' ' + txtI : wcEmoji(cur.weather_code) + ' ' + wc(cur.weather_code), cor: '' },
     { rotulo: 'Sensação térmica', valor: fmt(cur.apparent_temperature, 0) + '°C' },
     { rotulo: 'Umidade do ar', valor: fmt(cur.relative_humidity_2m, 0) + '%' },
     { rotulo: 'Vento', valor: fmt(cur.wind_speed_10m, 0) + ' km/h', sub: ventoTexto(cur.wind_speed_10m) + ' · rajadas ' + fmt(cur.wind_gusts_10m, 0) + ' km/h' },
@@ -185,11 +240,13 @@ async function handlerTempo(item, q) {
     case 'nascer-e-por-do-sol': blocos = [pick('Nascer do sol', 'Pôr do sol')]; break;
     default: blocos = [cartaoAgora];
   }
-  return { blocos, fonte: 'Open-Meteo', local };
+  return { blocos, fonte: txtI ? 'INMET + Open-Meteo' : 'Open-Meteo', local };
 }
 async function handlerPrevisao(item, q) {
   const c = coord(q); const { d } = await clima(c); const dd = d.daily || {};
-  const linha = i => [dia(dd.time[i]), wcEmoji(dd.weather_code[i]) + ' ' + wc(dd.weather_code[i]), fmt(dd.temperature_2m_max[i], 0) + '° / ' + fmt(dd.temperature_2m_min[i], 0) + '°', (dd.precipitation_probability_max[i] == null ? '—' : dd.precipitation_probability_max[i] + '%'), fmt(dd.precipitation_sum[i], 1) + ' mm'];
+  const imP = await inmetMapa(c); let usouInmet = false;
+  const tempoLinha = i => { const t = imP ? inmetTexto(imP[dd.time[i]], dd.time[i] === hojeISO()) : null; if (t) { usouInmet = true; return inmetEmoji(t) + ' ' + t; } return wcEmoji(dd.weather_code[i]) + ' ' + wc(dd.weather_code[i]); };
+  const linha = i => [dia(dd.time[i]), tempoLinha(i), fmt(dd.temperature_2m_max[i], 0) + '° / ' + fmt(dd.temperature_2m_min[i], 0) + '°', (dd.precipitation_probability_max[i] == null ? '—' : dd.precipitation_probability_max[i] + '%'), fmt(dd.precipitation_sum[i], 1) + ' mm'];
   const cols = ['Dia', 'Tempo', 'Máx / Mín', 'Prob. chuva', 'Chuva'];
   const dias = n => Array.from({ length: Math.min(n, (dd.time || []).length) }, (_, i) => linha(i));
   let blocos;
@@ -204,7 +261,7 @@ async function handlerPrevisao(item, q) {
     case 'previsao-para-outras-cidades': blocos = [texto('Use o botão “Trocar cidade” acima para ver a previsão de qualquer cidade.'), tabela(cols, dias(5))]; break;
     default: blocos = [tabela(cols, dias(5))];
   }
-  return { blocos, fonte: 'Open-Meteo', local: c.cidade || 'sua cidade' };
+  return { blocos, fonte: usouInmet ? 'INMET + Open-Meteo' : 'Open-Meteo', local: c.cidade || 'sua cidade' };
 }
 async function handlerAlertas(item, q) {
   const c = coord(q); const { d } = await clima(c); const dd = d.daily || {}; const h = d.hourly || {};
