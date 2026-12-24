@@ -303,7 +303,7 @@ function criarApp(pool) {
     if (!/^[A-Za-z0-9_.\-À-ÿ]{3,20}$/.test(apelido)) return res.status(400).json({ erro: 'Apelido: 3 a 20 letras, números, ponto, traço ou _ (sem espaços).' });
     if (senha.length < 6 || senha.length > 72) return res.status(400).json({ erro: 'A senha precisa ter pelo menos 6 caracteres.' });
     const tel = String(b.tel_fim || '').replace(/\D/g, '');
-    if (!/^\d{4}$/.test(tel)) return res.status(400).json({ erro: 'Informe os 4 últimos números do seu celular.' });
+    if (tel && !/^\d{4}$/.test(tel)) return res.status(400).json({ erro: 'Os 4 últimos números do celular são inválidos.' });
     const al = apelido.toLowerCase();
     const hash = await bcrypt.hash(senha, 10);
     let refId = null;
