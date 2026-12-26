@@ -593,7 +593,9 @@ if (require.main === module) {
   const fs = require('fs');
   if (!CFG.jwt || CFG.jwt.length < 16) { console.error('Defina JWT_SECRET (texto longo e aleatório).'); process.exit(1); }
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL && !/localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
-  pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8')).then(() => {
+  pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8'))
+    .then(() => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo'")) // garante a coluna do plano mesmo sem o schema.sql novo
+    .then(() => {
     const { app } = criarApp(pool);
     const port = process.env.PORT || 3000;
     app.listen(port, () => console.log('MeusAgentes backend na porta ' + port));
