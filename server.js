@@ -24,6 +24,8 @@ const CFG = {
   adminUser: (process.env.ADMIN_USER || '').toLowerCase(),
   adminPass: process.env.ADMIN_PASS || '',
   bonus: 50,
+  precoUpgrade: parseFloat(process.env.PRECO_UPGRADE || '12.90'), // quem tem o plano básico paga a diferença para o combo completo
+  comissaoUpgrade: 7,    // completa os R$ 10 do combo para quem indicou (já recebeu R$ 3 na venda do plano básico)
   comissao: 10,          // venda do combo completo (R$ 19,90)
   comissaoBasico: 3,     // venda do plano Agentes + Painel (R$ 7)
   minSaque: 200,
@@ -147,20 +149,20 @@ function criarApp(pool) {
   }
   const precoDoPlano = (plano) => (plano === 'basico' ? CFG.precoBasico : CFG.preco);
   const tituloDoPlano = (plano) => (plano === 'basico' ? 'MeusAgentes IA — Plano Agentes + Painel (vitalício)' : 'MeusAgentes IA — Combo completo (vitalício)');
-  async function criarCheckout(user) {
-    if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user);
+  async function criarCheckout(user, up) {
+    if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user, up);
     // API de Orders (Checkout Pro). O aviso de pagamento é configurado no painel do Mercado Pago (Webhooks → evento "Order").
-    const preco = precoDoPlano(user.plano).toFixed(2);
+    const preco = (up ? CFG.precoUpgrade : precoDoPlano(user.plano)).toFixed(2);
     const body = {
       type: 'online',
       processing_mode: 'manual',
       total_amount: preco,
-      external_reference: String(user.id),
+      external_reference: (up ? 'U' : '') + String(user.id),
       payer: { email: user.email || ('cliente' + user.id + '@meusagentesia.com.br') },
-      items: [{ title: tituloDoPlano(user.plano), unit_price: preco, quantity: 1 }],
+      items: [{ title: up ? 'MeusAgentes IA — Upgrade para o Combo completo' : tituloDoPlano(user.plano), unit_price: preco, quantity: 1 }],
       config: { online: {
-        success_url: CFG.site + '/ma_membro.html?pago=1',
-        pending_url: CFG.site + '/ma_membro.html?pago=pendente',
+        success_url: CFG.site + (up ? '/index-socio.html?upgrade=1' : '/ma_membro.html?pago=1'),
+        pending_url: CFG.site + (up ? '/index-socio.html?upgrade=pendente' : '/ma_membro.html?pago=pendente'),
         failure_url: CFG.site + '/?pagamento=falhou',
         auto_return: 'approved',
       } },
@@ -169,13 +171,13 @@ function criarApp(pool) {
     if (!o.checkout_url) throw new Error('Mercado Pago: resposta sem checkout_url');
     return o.checkout_url;
   }
-  async function criarCheckoutPreferences(user) {
+  async function criarCheckoutPreferences(user, up) {
     const pref = await mp('/checkout/preferences', {
       method: 'POST',
       body: JSON.stringify({
-        items: [{ title: tituloDoPlano(user.plano), quantity: 1, currency_id: 'BRL', unit_price: precoDoPlano(user.plano) }],
-        external_reference: String(user.id),
-        back_urls: { success: CFG.site + '/ma_membro.html?pago=1', pending: CFG.site + '/ma_membro.html?pago=pendente', failure: CFG.site + '/?pagamento=falhou' },
+        items: [{ title: up ? 'MeusAgentes IA — Upgrade para o Combo completo' : tituloDoPlano(user.plano), quantity: 1, currency_id: 'BRL', unit_price: up ? CFG.precoUpgrade : precoDoPlano(user.plano) }],
+        external_reference: (up ? 'U' : '') + String(user.id),
+        back_urls: { success: CFG.site + (up ? '/index-socio.html?upgrade=1' : '/ma_membro.html?pago=1'), pending: CFG.site + (up ? '/index-socio.html?upgrade=pendente' : '/ma_membro.html?pago=pendente'), failure: CFG.site + '/?pagamento=falhou' },
         auto_return: 'approved',
         notification_url: CFG.publicUrl ? CFG.publicUrl + '/webhook/mercadopago' : undefined,
         statement_descriptor: 'MEUSAGENTESIA',
@@ -226,12 +228,37 @@ function criarApp(pool) {
     });
   }
 
+  /* Upgrade do plano básico para o combo completo (paga só a diferença). Idempotente. */
+  async function ativarUpgrade(userId, mpPaymentId, valor) {
+    return tx(async (c) => {
+      const dup = await c.query('SELECT id FROM payments WHERE mp_payment_id=$1', [String(mpPaymentId)]);
+      if (dup.rows.length) return { duplicado: true };
+      const u = (await c.query('SELECT * FROM users WHERE id=$1', [userId])).rows[0];
+      if (!u || u.status !== 'ativo') return { erro: 'usuario' };
+      const agora = new Date();
+      let refId = null, refCodigo = null;
+      if (u.referrer_id) {
+        const r = (await c.query('SELECT id, codigo, status FROM users WHERE id=$1', [u.referrer_id])).rows[0];
+        if (r && r.status === 'ativo' && r.id !== u.id) { refId = r.id; refCodigo = r.codigo; }
+      }
+      const pay = (await c.query('INSERT INTO payments(mp_payment_id,user_id,valor,status,ref_codigo) VALUES($1,$2,$3,$4,$5) RETURNING id',
+        [String(mpPaymentId), userId, valor, 'aprovado', refCodigo])).rows[0];
+      await c.query("UPDATE users SET plano='completo' WHERE id=$1", [userId]);
+      if (refId && u.plano === 'basico') {
+        await c.query('INSERT INTO ledger(user_id,delta,tipo,payment_id,motivo,liberado_em) VALUES($1,$2,$3,$4,$5,$6)',
+          [refId, CFG.comissaoUpgrade, 'indicacao', pay.id, 'Upgrade de ' + u.apelido, addDias(agora, CFG.garantiaDias)]);
+      }
+      return { ok: true };
+    });
+  }
+
   /* Estorno / chargeback: cancela a comissão do afiliado (mantendo a mesma data de liberação). */
   async function estornar(mpPaymentId) {
     return tx(async (c) => {
       const p = (await c.query('SELECT * FROM payments WHERE mp_payment_id=$1', [String(mpPaymentId)])).rows[0];
       if (!p || p.status === 'estornado') return { nada: true };
       await c.query('UPDATE payments SET status=$1, estornado_em=$2 WHERE id=$3', ['estornado', new Date(), p.id]);
+      if (Math.abs(Number(p.valor) - CFG.precoUpgrade) < 0.01) await c.query("UPDATE users SET plano='basico' WHERE id=$1", [p.user_id]); // era um upgrade
       const cred = (await c.query('SELECT * FROM ledger WHERE payment_id=$1 AND tipo=$2', [p.id, 'indicacao'])).rows[0];
       if (cred) {
         await c.query('INSERT INTO ledger(user_id,delta,tipo,payment_id,motivo,liberado_em) VALUES($1,$2,$3,$4,$5,$6)',
@@ -243,12 +270,13 @@ function criarApp(pool) {
 
   async function processarPagamento(mpPaymentId) {
     const pg = await mp('/v1/payments/' + encodeURIComponent(mpPaymentId));
-    const userId = parseInt(pg.external_reference, 10);
+    const refExt = String(pg.external_reference || ''), ehUp = refExt[0] === 'U';
+    const userId = parseInt(ehUp ? refExt.slice(1) : refExt, 10);
     if (!userId) return;
     if (pg.status === 'approved') {
       const plano = ((await q('SELECT plano FROM users WHERE id=$1', [userId])).rows[0] || {}).plano;
-      if (Number(pg.transaction_amount) + 0.001 < precoDoPlano(plano)) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
-      const r = await ativar(userId, pg.id, Number(pg.transaction_amount), pg.payer && pg.payer.email);
+      if (Number(pg.transaction_amount) + 0.001 < (ehUp ? CFG.precoUpgrade : precoDoPlano(plano))) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
+      const r = ehUp ? await ativarUpgrade(userId, pg.id, Number(pg.transaction_amount)) : await ativar(userId, pg.id, Number(pg.transaction_amount), pg.payer && pg.payer.email);
       if (r.ok) await log('sistema', 'Pagamento aprovado: conta #' + userId + ' ativada');
     } else if (pg.status === 'refunded' || pg.status === 'charged_back') {
       const r = await estornar(pg.id);
@@ -259,7 +287,8 @@ function criarApp(pool) {
   // Pedido (API de Orders): confirma direto na API do Mercado Pago, nunca pelo corpo do aviso.
   async function processarPedido(orderId) {
     const o = await mp('/v1/orders/' + encodeURIComponent(orderId));
-    const userId = parseInt(o.external_reference, 10);
+    const refExt = String(o.external_reference || ''), ehUp = refExt[0] === 'U';
+    const userId = parseInt(ehUp ? refExt.slice(1) : refExt, 10);
     if (!userId) return;
     const t = o.transactions || {};
     const pags = t.payments || [];
@@ -274,9 +303,9 @@ function criarApp(pool) {
     if (o.status === 'processed' && pag && pag.status === 'processed') {
       const pago = Number(pag.paid_amount || pag.amount || o.total_paid_amount || 0);
       const plano = ((await q('SELECT plano FROM users WHERE id=$1', [userId])).rows[0] || {}).plano;
-      if (pago + 0.001 < precoDoPlano(plano)) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
+      if (pago + 0.001 < (ehUp ? CFG.precoUpgrade : precoDoPlano(plano))) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
       const email = o.payer && o.payer.email && !/@meusagentesia\.com\.br$/i.test(o.payer.email) ? o.payer.email : null;
-      const r = await ativar(userId, chave, pago, email);
+      const r = ehUp ? await ativarUpgrade(userId, chave, pago) : await ativar(userId, chave, pago, email);
       if (r.ok) await log('sistema', 'Pedido aprovado: conta #' + userId + ' ativada');
     }
   }
@@ -376,6 +405,15 @@ function criarApp(pool) {
   }));
 
   /* =================== ÁREA DO MEMBRO =================== */
+  // Upgrade: quem tem o plano básico paga a diferença e passa para o combo completo
+  app.post('/upgrade', authMembro, wrap(async (req, res) => {
+    const u = (await q('SELECT * FROM users WHERE id=$1', [req.uid])).rows[0];
+    if (!u || u.status !== 'ativo') return res.status(403).json({ erro: 'Conta sem acesso.' });
+    if (u.plano !== 'basico') return res.status(400).json({ erro: 'Você já tem o combo completo.' });
+    const url = await criarCheckout(u, true);
+    res.json({ url, valor: CFG.precoUpgrade });
+  }));
+
   app.get('/me', authMembro, wrap(async (req, res) => {
     const u = (await q('SELECT * FROM users WHERE id=$1', [req.uid])).rows[0];
     if (!u || u.status !== 'ativo') return res.status(403).json({ erro: 'Conta sem acesso.' });
@@ -390,7 +428,7 @@ function criarApp(pool) {
     const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
     const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
     res.json({
-      apelido: u.apelido, plano: u.plano === 'basico' ? 'basico' : 'completo', tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/ma_divulga.html?ref=' + u.codigo,
+      apelido: u.apelido, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/ma_divulga.html?ref=' + u.codigo,
       coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
       indicacoes: ind.map((i) => ({
         nome: i.apelido,
