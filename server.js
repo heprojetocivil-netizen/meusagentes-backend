@@ -148,7 +148,7 @@ function criarApp(pool) {
     return r.json();
   }
   const precoDoPlano = (plano) => (plano === 'basico' ? CFG.precoBasico : CFG.preco);
-  const tituloDoPlano = (plano) => (plano === 'basico' ? 'MeusAgentes IA — Plano Agentes + Painel (vitalício)' : 'MeusAgentes IA — Combo completo (vitalício)');
+  const tituloDoPlano = (plano) => (plano === 'basico' ? 'MeusAgentes IA — Agentes + Jogos + Painel de Afiliados (vitalício)' : 'MeusAgentes IA — Combo completo (vitalício)');
   async function criarCheckout(user, up) {
     if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user, up);
     // API de Orders (Checkout Pro). O aviso de pagamento é configurado no painel do Mercado Pago (Webhooks → evento "Order").
