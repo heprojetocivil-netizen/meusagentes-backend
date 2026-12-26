@@ -1,8 +1,8 @@
 'use strict';
 /* MeusAgentes IA — backend (Railway)
    Fluxo: cadastro (apelido+senha) -> conta PENDENTE -> Mercado Pago -> webhook aprovado
-          -> conta ATIVA + código de afiliado + 50 coins de bônus + 10 coins para quem indicou.
-   Coins aparecem na hora, mas só podem ser sacadas 7 dias depois da compra (garantia). */
+          -> conta ATIVA + código de afiliado + R$ 50 de bônus + comissão (R$ 3 ou R$ 10) para quem indicou.
+   Os valores aparecem na hora, mas só podem ser sacadas 7 dias depois da compra (garantia). */
 
 const express = require('express');
 const cors = require('cors');
@@ -19,11 +19,13 @@ const CFG = {
   mpSecret: process.env.MP_WEBHOOK_SECRET || '',
   mpModo: (process.env.MP_MODE || 'orders').toLowerCase(),
   mpApi: process.env.MP_API_BASE || 'https://api.mercadopago.com',
-  preco: parseFloat(process.env.PRECO || '19.90'),
+  preco: parseFloat(process.env.PRECO || '19.90'),               // plano completo (chegou por link de afiliado)
+  precoBasico: parseFloat(process.env.PRECO_BASICO || '7.00'),    // plano básico (chegou direto)
   adminUser: (process.env.ADMIN_USER || '').toLowerCase(),
   adminPass: process.env.ADMIN_PASS || '',
   bonus: 50,
-  comissao: 10,
+  comissao: 10,          // venda do combo completo (R$ 19,90)
+  comissaoBasico: 3,     // venda do plano Agentes + Painel (R$ 7)
   minSaque: 200,
   garantiaDias: 7,
   publicUrl: (process.env.PUBLIC_URL || '').replace(/\/$/, ''), // URL deste servidor (para o webhook)
@@ -143,17 +145,19 @@ function criarApp(pool) {
     if (!r.ok) throw new Error('Mercado Pago ' + r.status + ' ' + (await r.text()).slice(0, 200));
     return r.json();
   }
+  const precoDoPlano = (plano) => (plano === 'basico' ? CFG.precoBasico : CFG.preco);
+  const tituloDoPlano = (plano) => (plano === 'basico' ? 'MeusAgentes IA — Plano Agentes + Painel (vitalício)' : 'MeusAgentes IA — Combo completo (vitalício)');
   async function criarCheckout(user) {
     if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user);
     // API de Orders (Checkout Pro). O aviso de pagamento é configurado no painel do Mercado Pago (Webhooks → evento "Order").
-    const preco = CFG.preco.toFixed(2);
+    const preco = precoDoPlano(user.plano).toFixed(2);
     const body = {
       type: 'online',
       processing_mode: 'manual',
       total_amount: preco,
       external_reference: String(user.id),
       payer: { email: user.email || ('cliente' + user.id + '@meusagentesia.com.br') },
-      items: [{ title: 'MeusAgentes IA — Acesso vitalício', unit_price: preco, quantity: 1 }],
+      items: [{ title: tituloDoPlano(user.plano), unit_price: preco, quantity: 1 }],
       config: { online: {
         success_url: CFG.site + '/ma_membro.html?pago=1',
         pending_url: CFG.site + '/ma_membro.html?pago=pendente',
@@ -169,7 +173,7 @@ function criarApp(pool) {
     const pref = await mp('/checkout/preferences', {
       method: 'POST',
       body: JSON.stringify({
-        items: [{ title: 'MeusAgentes IA — Acesso vitalício', quantity: 1, currency_id: 'BRL', unit_price: CFG.preco }],
+        items: [{ title: tituloDoPlano(user.plano), quantity: 1, currency_id: 'BRL', unit_price: precoDoPlano(user.plano) }],
         external_reference: String(user.id),
         back_urls: { success: CFG.site + '/ma_membro.html?pago=1', pending: CFG.site + '/ma_membro.html?pago=pendente', failure: CFG.site + '/?pagamento=falhou' },
         auto_return: 'approved',
@@ -216,7 +220,7 @@ function criarApp(pool) {
       }
       if (refId) {
         await c.query('INSERT INTO ledger(user_id,delta,tipo,payment_id,motivo,liberado_em) VALUES($1,$2,$3,$4,$5,$6)',
-          [refId, CFG.comissao, 'indicacao', pay.id, 'Indicação de ' + u.apelido, addDias(agora, CFG.garantiaDias)]);
+          [refId, u.plano === 'basico' ? CFG.comissaoBasico : CFG.comissao, 'indicacao', pay.id, 'Indicação de ' + u.apelido, addDias(agora, CFG.garantiaDias)]);
       }
       return { ok: true, paymentId: pay.id };
     });
@@ -242,7 +246,8 @@ function criarApp(pool) {
     const userId = parseInt(pg.external_reference, 10);
     if (!userId) return;
     if (pg.status === 'approved') {
-      if (Number(pg.transaction_amount) + 0.001 < CFG.preco) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
+      const plano = ((await q('SELECT plano FROM users WHERE id=$1', [userId])).rows[0] || {}).plano;
+      if (Number(pg.transaction_amount) + 0.001 < precoDoPlano(plano)) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
       const r = await ativar(userId, pg.id, Number(pg.transaction_amount), pg.payer && pg.payer.email);
       if (r.ok) await log('sistema', 'Pagamento aprovado: conta #' + userId + ' ativada');
     } else if (pg.status === 'refunded' || pg.status === 'charged_back') {
@@ -268,7 +273,8 @@ function criarApp(pool) {
     }
     if (o.status === 'processed' && pag && pag.status === 'processed') {
       const pago = Number(pag.paid_amount || pag.amount || o.total_paid_amount || 0);
-      if (pago + 0.001 < CFG.preco) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
+      const plano = ((await q('SELECT plano FROM users WHERE id=$1', [userId])).rows[0] || {}).plano;
+      if (pago + 0.001 < precoDoPlano(plano)) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
       const email = o.payer && o.payer.email && !/@meusagentesia\.com\.br$/i.test(o.payer.email) ? o.payer.email : null;
       const r = await ativar(userId, chave, pago, email);
       if (r.ok) await log('sistema', 'Pedido aprovado: conta #' + userId + ' ativada');
@@ -296,6 +302,17 @@ function criarApp(pool) {
     res.json({ ok: true });
   }));
 
+  // Qual plano/preço vale para quem chegou com este código de afiliado (a página de compra usa para mostrar o valor certo)
+  app.get('/plano', wrap(async (req, res) => {
+    const ref = String(req.query.ref || '').toUpperCase().trim();
+    let plano = 'basico';
+    if (/^[A-Z0-9]{4,12}$/.test(ref)) {
+      const r = await q("SELECT id FROM users WHERE codigo=$1 AND status='ativo'", [ref]);
+      if (r.rows.length) plano = 'completo';
+    }
+    res.json({ plano, valor: precoDoPlano(plano) });
+  }));
+
   app.post('/cadastro', limiteCadastro, wrap(async (req, res) => {
     const b = req.body || {};
     const apelido = String(b.apelido || '').trim();
@@ -312,17 +329,19 @@ function criarApp(pool) {
       const r = await q("SELECT id FROM users WHERE codigo=$1 AND status='ativo'", [ref]);
       if (r.rows.length) refId = r.rows[0].id;
     }
+    // O cliente escolhe o plano na página de compra: basico (R$ 7) ou completo (R$ 19,90). Sem escolha → completo.
+    const plano = b.plano === 'basico' ? 'basico' : 'completo';
     let user;
     const ex = (await q('SELECT * FROM users WHERE apelido_lower=$1', [al])).rows[0];
     if (ex) {
       // Conta pendente (não pagou ainda): se a senha confere, permite tentar pagar de novo.
-      if (ex.status === 'pendente' && (await bcrypt.compare(senha, ex.senha_hash))) { user = ex; await q('UPDATE users SET tel_fim=$1 WHERE id=$2', [tel, ex.id]); }
+      if (ex.status === 'pendente' && (await bcrypt.compare(senha, ex.senha_hash))) { user = (await q('UPDATE users SET tel_fim=$1, plano=$2, referrer_id=$3 WHERE id=$4 RETURNING *', [tel, plano, refId, ex.id])).rows[0]; }
       else return res.status(409).json({ erro: 'Este apelido já está em uso. Escolha outro.' });
     } else {
-      user = (await q('INSERT INTO users(apelido,apelido_lower,senha_hash,referrer_id,ip,tel_fim) VALUES($1,$2,$3,$4,$5,$6) RETURNING *', [apelido, al, hash, refId, ipDe(req), tel])).rows[0];
+      user = (await q('INSERT INTO users(apelido,apelido_lower,senha_hash,referrer_id,ip,tel_fim,plano) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *', [apelido, al, hash, refId, ipDe(req), tel, plano])).rows[0];
     }
     const url = await criarCheckout(user);
-    res.json({ url });
+    res.json({ url, plano, valor: precoDoPlano(plano) });
   }));
 
   app.post('/login', limiteLogin, wrap(async (req, res) => {
@@ -371,7 +390,7 @@ function criarApp(pool) {
     const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
     const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
     res.json({
-      apelido: u.apelido, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/ma_divulga.html?ref=' + u.codigo,
+      apelido: u.apelido, plano: u.plano === 'basico' ? 'basico' : 'completo', tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/ma_divulga.html?ref=' + u.codigo,
       coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
       indicacoes: ind.map((i) => ({
         nome: i.apelido,
@@ -405,25 +424,25 @@ function criarApp(pool) {
       const l = (await c.query('SELECT delta, liberado_em FROM ledger WHERE user_id=$1', [u.id])).rows;
       let lib = 0; const agora = Date.now();
       l.forEach((x) => { if (new Date(x.liberado_em).getTime() <= agora) lib += x.delta; });
-      if (lib < CFG.minSaque) return { erro: 'Você precisa de ' + CFG.minSaque + ' MA Coins liberados para solicitar o resgate.' };
+      if (lib < CFG.minSaque) return { erro: 'Você precisa de ' + CFG.minSaque + ' reais liberados para solicitar o resgate.' };
       await c.query('UPDATE users SET pix=$1 WHERE id=$2', [pix, u.id]);
       const sq = (await c.query('INSERT INTO saques(user_id,coins,pix) VALUES($1,$2,$3) RETURNING id', [u.id, lib, pix])).rows[0];
       await c.query('INSERT INTO ledger(user_id,delta,tipo,motivo) VALUES($1,$2,$3,$4)', [u.id, -lib, 'saque', 'Resgate #' + sq.id]);
-      // A carteira recomeça na hora com o bônus de 50 MA Coins.
+      // A carteira recomeça na hora com o bônus de R$ 50.
       await c.query('INSERT INTO ledger(user_id,delta,tipo,motivo) VALUES($1,$2,$3,$4)', [u.id, CFG.bonus, 'bonus', 'Bônus renovado ao solicitar o resgate #' + sq.id]);
       return { ok: true, id: sq.id, coins: lib, apelido: u.apelido };
     });
     if (r.erro) return res.status(400).json(r);
-    avisarSac('Novo pedido de resgate #' + r.id, 'Membro: ' + r.apelido + '\nValor: R$ ' + r.coins + ',00 (' + r.coins + ' MA Coins)\nChave Pix: ' + pix + '\n\nPague pelo painel admin e marque como PAGO.');
+    avisarSac('Novo pedido de resgate #' + r.id, 'Membro: ' + r.apelido + '\nValor: R$ ' + r.coins + ',00\nChave Pix: ' + pix + '\n\nPague pelo painel admin e marque como PAGO.');
     res.json({ ok: true, id: r.id, coins: r.coins });
   }));
 
   const limiteChamado = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas mensagens. Tente mais tarde.' } });
   const SYS_SUPORTE = `Você é a IA de Suporte do MeusAgentes IA. Responda em português do Brasil, simples, curto (máx. 6 linhas), passo a passo, sem markdown.
 FATOS REAIS (use só estes, nunca invente):
-- Acesso vitalício por pagamento único de R$ ${CFG.preco.toFixed(2).replace('.', ',')}, pago pelo Mercado Pago (Pix, cartão ou boleto). Na fatura aparece como MEUSAGENTESIA/Mercado Pago.
+- Acesso vitalício por pagamento único: R$ ${CFG.precoBasico.toFixed(2).replace('.', ',')} (22 agentes + painel de afiliado, para quem entra direto no site) ou R$ ${CFG.preco.toFixed(2).replace('.', ',')} (combo completo, para quem entra por link de afiliado), pago pelo Mercado Pago (Pix, cartão ou boleto). Na fatura aparece como MEUSAGENTESIA/Mercado Pago.
 - Login: apelido + senha, na página de membro. A sessão dura 30 dias; depois é só entrar de novo (o acesso não expira).
-- Afiliados: cada membro tem um link único. Cada venda confirmada rende 10 MA Coins (1 coin = R$1), liberados após 7 dias de garantia. A carteira começa com 50 coins. Saque mínimo: 200 coins, pedido na área do membro; depois do pedido a carteira volta a 50. O pagamento é feito por Pix pela equipe em até 2 dias úteis.
+- Afiliados: cada membro tem um link único. Cada venda confirmada rende R$ 3 (plano de R$ 7) ou R$ 10 (combo de R$ 19,90), liberados após 7 dias de garantia. A carteira começa com R$ 50. Saque mínimo: R$ 200, pedido na área do membro; depois do pedido a carteira volta a R$ 50. O pagamento é feito por Pix pela equipe em até 12 horas úteis.
 - Telefone Premiado: R$100 por Pix toda semana; sorteio pela Loteria Federal no domingo; o número é os 4 últimos dígitos do telefone; quem ganhar manda "Ganhei!" no WhatsApp (31) 99331-1907 usando o mesmo celular; o telefone precisa estar no nome do dono há 30+ dias.
 - Serviços do menu ao vivo podem demorar ou falhar por instabilidade da fonte; orientar a recarregar a página e tentar de novo em alguns minutos.
 - A Casa dos Agentes de IA estreia em 1º de janeiro de 2027.
