@@ -440,7 +440,7 @@ function criarApp(pool) {
     const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
     const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
     res.json({
-      apelido: u.apelido, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
+      apelido: u.apelido, inicio: u.ativado_em || u.criado_em, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
       coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
       indicacoes: ind.map((i) => ({
         nome: i.apelido,
