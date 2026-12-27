@@ -342,6 +342,16 @@ function criarApp(pool) {
     res.json({ plano, valor: precoDoPlano(plano) });
   }));
 
+  const limiteApelido = rateLimit({ windowMs: 60 * 60 * 1000, max: 80, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas tentativas. Tente mais tarde.' } });
+  // Confere, antes do pagamento, se o apelido está livre (conta paga/ativa, ou pendente recente = em uso).
+  app.get('/apelido-livre', limiteApelido, wrap(async (req, res) => {
+    const al = String(req.query.a || '').trim().toLowerCase();
+    if (!/^[a-z0-9_.\-à-ÿ]{3,20}$/.test(al)) return res.status(400).json({ erro: 'Apelido inválido.' });
+    const ex = (await q('SELECT status, criado_em FROM users WHERE apelido_lower=$1', [al])).rows[0];
+    const livre = !ex || (ex.status === 'pendente' && (Date.now() - new Date(ex.criado_em).getTime()) > 2 * 3600 * 1000);
+    res.json({ livre });
+  }));
+
   app.post('/cadastro', limiteCadastro, wrap(async (req, res) => {
     const b = req.body || {};
     const apelido = String(b.apelido || '').trim();
@@ -365,6 +375,8 @@ function criarApp(pool) {
     if (ex) {
       // Conta pendente (não pagou ainda): se a senha confere, permite tentar pagar de novo.
       if (ex.status === 'pendente' && (await bcrypt.compare(senha, ex.senha_hash))) { user = (await q('UPDATE users SET tel_fim=$1, plano=$2, referrer_id=$3 WHERE id=$4 RETURNING *', [tel, plano, refId, ex.id])).rows[0]; }
+      // Conta pendente abandonada (não pagou há mais de 2 horas): o apelido volta a ficar livre, com a nova senha.
+      else if (ex.status === 'pendente' && (Date.now() - new Date(ex.criado_em).getTime()) > 2 * 3600 * 1000) { user = (await q('UPDATE users SET senha_hash=$1, tel_fim=$2, plano=$3, referrer_id=$4, criado_em=now() WHERE id=$5 RETURNING *', [hash, tel, plano, refId, ex.id])).rows[0]; }
       else return res.status(409).json({ erro: 'Este apelido já está em uso. Escolha outro.' });
     } else {
       user = (await q('INSERT INTO users(apelido,apelido_lower,senha_hash,referrer_id,ip,tel_fim,plano) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *', [apelido, al, hash, refId, ipDe(req), tel, plano])).rows[0];
@@ -428,7 +440,7 @@ function criarApp(pool) {
     const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
     const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
     res.json({
-      apelido: u.apelido, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/ma_divulga.html?ref=' + u.codigo,
+      apelido: u.apelido, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
       coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
       indicacoes: ind.map((i) => ({
         nome: i.apelido,
