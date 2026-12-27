@@ -1,7 +1,7 @@
 'use strict';
 /* MeusAgentes IA — backend (Railway)
    Fluxo: cadastro (apelido+senha) -> conta PENDENTE -> Mercado Pago -> webhook aprovado
-          -> conta ATIVA + código de afiliado + R$ 50 de bônus + comissão (R$ 3 ou R$ 10) para quem indicou.
+          -> conta ATIVA + código de afiliado + R$ 50 de bônus + comissão (R$ 10) para quem indicou.
    Os valores aparecem na hora, mas só podem ser sacadas 7 dias depois da compra (garantia). */
 
 const express = require('express');
@@ -334,7 +334,7 @@ function criarApp(pool) {
   // Qual plano/preço vale para quem chegou com este código de afiliado (a página de compra usa para mostrar o valor certo)
   app.get('/plano', wrap(async (req, res) => {
     const ref = String(req.query.ref || '').toUpperCase().trim();
-    let plano = 'basico';
+    let plano = 'completo';
     if (/^[A-Z0-9]{4,12}$/.test(ref)) {
       const r = await q("SELECT id FROM users WHERE codigo=$1 AND status='ativo'", [ref]);
       if (r.rows.length) plano = 'completo';
@@ -366,6 +366,7 @@ function criarApp(pool) {
     if (typeof z.pd === 'string' && z.pd.length <= 3000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
+  app.get('/versao', (req, res) => res.json({ versao: 'quiz-na-conta-1', quizNaConta: true }));
   app.post('/cadastro', limiteCadastro, wrap(async (req, res) => {
     const b = req.body || {};
     const apelido = String(b.apelido || '').trim();
@@ -383,7 +384,7 @@ function criarApp(pool) {
       if (r.rows.length) refId = r.rows[0].id;
     }
     // O cliente escolhe o plano na página de compra: basico (R$ 7) ou completo (R$ 19,90). Sem escolha → completo.
-    const plano = b.plano === 'basico' ? 'basico' : 'completo';
+    const plano = 'completo'; // preço único R$ 19,90 (o plano de R$ 7 foi encerrado)
     let user;
     const ex = (await q('SELECT * FROM users WHERE apelido_lower=$1', [al])).rows[0];
     if (ex) {
@@ -507,7 +508,7 @@ function criarApp(pool) {
 FATOS REAIS (use só estes, nunca invente):
 - Acesso vitalício por pagamento único: R$ ${CFG.precoBasico.toFixed(2).replace('.', ',')} (23 agentes + painel de afiliado, para quem entra direto no site) ou R$ ${CFG.preco.toFixed(2).replace('.', ',')} (combo completo, para quem entra por link de afiliado), pago pelo Mercado Pago (Pix, cartão ou boleto). Na fatura aparece como MEUSAGENTESIA/Mercado Pago.
 - Login: apelido + senha, na página de membro. A sessão dura 30 dias; depois é só entrar de novo (o acesso não expira).
-- Afiliados: cada membro tem um link único. Cada venda confirmada rende R$ 3 (plano de R$ 7) ou R$ 10 (combo de R$ 19,90), liberados após 7 dias de garantia. A carteira começa com R$ 50. Saque mínimo: R$ 200, pedido na área do membro; depois do pedido a carteira volta a R$ 50. O pagamento é feito por Pix pela equipe em até 12 horas úteis.
+- Afiliados: cada membro tem um link único. Cada venda confirmada rende R$ 10 (combo de R$ 19,90, preço único), liberados após 7 dias de garantia. A carteira começa com R$ 50. Saque mínimo: R$ 200, pedido na área do membro; depois do pedido a carteira volta a R$ 50. O pagamento é feito por Pix pela equipe em até 12 horas úteis.
 - Telefone Premiado: R$100 por Pix toda semana; sorteio pela Loteria Federal no domingo; o número é os 4 últimos dígitos do telefone; quem ganhar manda "Ganhei!" no WhatsApp (31) 99331-1907 usando o mesmo celular; o telefone precisa estar no nome do dono há 30+ dias.
 - Serviços do menu ao vivo podem demorar ou falhar por instabilidade da fonte; orientar a recarregar a página e tentar de novo em alguns minutos.
 - A Casa dos Agentes de IA estreia em 1º de janeiro de 2027.
