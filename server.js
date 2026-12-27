@@ -352,6 +352,20 @@ function criarApp(pool) {
     res.json({ livre });
   }));
 
+  /* Perfil do quiz guardado na conta (para aparecer em qualquer aparelho). Só aceita campos conhecidos e texto sem tags. */
+  function limpaQuiz(z) {
+    if (!z || typeof z !== 'object') return null;
+    const TEMAS = ['renda', 'tempo', 'sobre', 'carr', 'tec', 'org', 'online'];
+    const t = (s, n) => String(s == null ? '' : s).replace(/[<>]/g, '').slice(0, n);
+    const o = {};
+    if (TEMAS.includes(z.c1)) o.c1 = z.c1;
+    if (Array.isArray(z.ag)) o.ag = z.ag.slice(0, 6).map((k) => t(k, 24)).filter(Boolean);
+    if (Number.isInteger(z.av) && z.av >= 0 && z.av <= 7) o.av = z.av;
+    if (z.pn) o.pn = t(z.pn, 80);
+    if (z.ps) o.ps = t(z.ps, 400);
+    if (typeof z.pd === 'string' && z.pd.length <= 3000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
+    return Object.keys(o).length ? JSON.stringify(o) : null;
+  }
   app.post('/cadastro', limiteCadastro, wrap(async (req, res) => {
     const b = req.body || {};
     const apelido = String(b.apelido || '').trim();
@@ -381,6 +395,7 @@ function criarApp(pool) {
     } else {
       user = (await q('INSERT INTO users(apelido,apelido_lower,senha_hash,referrer_id,ip,tel_fim,plano) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *', [apelido, al, hash, refId, ipDe(req), tel, plano])).rows[0];
     }
+    try { const qz = limpaQuiz(b.quiz); if (qz) await q('UPDATE users SET quiz=$1 WHERE id=$2', [qz, user.id]); } catch (e) { console.error('quiz', e.message); }
     const url = await criarCheckout(user);
     res.json({ url, plano, valor: precoDoPlano(plano) });
   }));
@@ -440,7 +455,7 @@ function criarApp(pool) {
     const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
     const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
     res.json({
-      apelido: u.apelido, inicio: u.ativado_em || u.criado_em, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
+      apelido: u.apelido, quiz: (function () { try { return u.quiz ? JSON.parse(u.quiz) : null; } catch (e) { return null; } })(), inicio: u.ativado_em || u.criado_em, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
       coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
       indicacoes: ind.map((i) => ({
         nome: i.apelido,
@@ -644,7 +659,8 @@ if (require.main === module) {
   if (!CFG.jwt || CFG.jwt.length < 16) { console.error('Defina JWT_SECRET (texto longo e aleatório).'); process.exit(1); }
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL && !/localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
   pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8'))
-    .then(() => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo'")) // garante a coluna do plano mesmo sem o schema.sql novo
+    .then(() => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo'"))
+    .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT')) // garante a coluna do plano mesmo sem o schema.sql novo
     .then(() => {
     const { app } = criarApp(pool);
     const port = process.env.PORT || 3000;
