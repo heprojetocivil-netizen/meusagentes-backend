@@ -369,6 +369,13 @@ function criarApp(pool) {
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
   app.get('/versao', (req, res) => res.json({ versao: 'quiz-na-conta-1', quizNaConta: true }));
+  // Abre a janela do bônus: o prazo é contado e conferido aqui no servidor (não dá para burlar mexendo no relógio do celular).
+  app.post('/oferta/inicio', wrap(async (req, res) => {
+    const MIN = 10;
+    const token = jwt.sign({ k: 'bonus' }, CFG.jwt, { expiresIn: MIN * 60 });
+    res.json({ token, restaMs: MIN * 60 * 1000 });
+  }));
+
   app.post('/cadastro', limiteCadastro, wrap(async (req, res) => {
     const b = req.body || {};
     const apelido = String(b.apelido || '').trim();
@@ -399,6 +406,8 @@ function criarApp(pool) {
       user = (await q('INSERT INTO users(apelido,apelido_lower,senha_hash,referrer_id,ip,tel_fim,plano) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *', [apelido, al, hash, refId, ipDe(req), tel, plano])).rows[0];
     }
     try { const qz = limpaQuiz(b.quiz); if (qz) await q('UPDATE users SET quiz=$1 WHERE id=$2', [qz, user.id]); } catch (e) { console.error('quiz', e.message); }
+    // Bônus de tempo limitado: só vale se o visitante clicou em ativar enquanto o prazo (10 min, emitido por este servidor) ainda estava valendo.
+    try { if (b.ofertaToken && jwt.verify(String(b.ofertaToken), CFG.jwt).k === 'bonus') await q('UPDATE users SET bonus_musica=true WHERE id=$1', [user.id]); } catch (e) { /* prazo vencido ou token inválido: sem bônus */ }
     const url = await criarCheckout(user);
     res.json({ url, plano, valor: precoDoPlano(plano) });
   }));
@@ -458,7 +467,7 @@ function criarApp(pool) {
     const av = (await q('SELECT texto FROM avisos ORDER BY id DESC LIMIT 1')).rows[0];
     const ch = (await q('SELECT * FROM chamados WHERE user_id=$1 ORDER BY criado_em DESC', [u.id])).rows;
     res.json({
-      apelido: u.apelido, quiz: (function () { try { return u.quiz ? JSON.parse(u.quiz) : null; } catch (e) { return null; } })(), inicio: u.ativado_em || u.criado_em, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
+      apelido: u.apelido, bonusMusica: !!u.bonus_musica, quiz: (function () { try { return u.quiz ? JSON.parse(u.quiz) : null; } catch (e) { return null; } })(), inicio: u.ativado_em || u.criado_em, plano: u.plano === 'basico' ? 'basico' : 'completo', valorUpgrade: CFG.precoUpgrade, tel_fim: u.tel_fim || '', codigo: u.codigo, link: CFG.site + '/?ref=' + u.codigo,
       coins: s.total, liberado: s.liberado, minSaque: CFG.minSaque, pix: u.pix || '',
       indicacoes: ind.map((i) => ({
         nome: i.apelido,
@@ -663,6 +672,7 @@ if (require.main === module) {
   const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.DATABASE_URL && !/localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL) ? { rejectUnauthorized: false } : false });
   pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8'))
     .then(() => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo'"))
+    .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_musica BOOLEAN DEFAULT false'))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT')) // garante a coluna do plano mesmo sem o schema.sql novo
     .then(() => {
     const { app } = criarApp(pool);

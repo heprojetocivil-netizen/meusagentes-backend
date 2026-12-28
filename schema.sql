@@ -75,3 +75,5 @@ ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT;  -- perfil do quiz (JSON) 
 ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo';  -- basico (R$ 7) | completo (R$ 19,90)
 
 ALTER TABLE chamados ADD COLUMN IF NOT EXISTS por_ia BOOLEAN NOT NULL DEFAULT false;
+
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_musica BOOLEAN DEFAULT false;  -- bônus de músicas (oferta de tempo limitado)
