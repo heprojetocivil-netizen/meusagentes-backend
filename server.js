@@ -38,6 +38,7 @@ function criarApp(pool) {
   app.set('trust proxy', 1);
   app.use(helmet());
   app.use(cors({ origin: CFG.site ? [CFG.site, CFG.site.replace('://www.', '://')] : true }));
+  app.use('/comentarios', express.json({ limit: '400kb' }));
   app.use(express.json({ limit: '20kb' }));
   const q = (sql, p) => pool.query(sql, p);
   // Porteiro do menu ao vivo: só membros ATIVOS (login válido). Confere o status a cada 60s.
@@ -543,6 +544,50 @@ REGRAS: nunca peça telefone completo, senha ou dados de cartão. Não prometa r
     res.json({ ok: true });
   }));
 
+
+  /* =================== COMENTÁRIOS (com moderação) =================== */
+  const limiteComent = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitos envios. Tente mais tarde.' } });
+  app.post('/comentarios', limiteComent, authMembro, wrap(async (req, res) => {
+    const texto = String((req.body && req.body.texto) || '').trim().slice(0, 500);
+    let foto = String((req.body && req.body.foto) || '');
+    if (texto.length < 5) return res.status(400).json({ erro: 'Escreva pelo menos 5 letras.' });
+    if (foto && (!/^data:image\/jpeg;base64,[A-Za-z0-9+\/=]+$/.test(foto) || foto.length > 280000)) return res.status(400).json({ erro: 'Foto inválida ou muito grande.' });
+    const pend = (await q("SELECT COUNT(*)::int n FROM comentarios WHERE user_id=$1 AND status='pendente'", [req.uid])).rows[0].n;
+    if (pend >= 3) return res.status(429).json({ erro: 'Você já tem 3 comentários aguardando aprovação.' });
+    const u = (await q('SELECT apelido FROM users WHERE id=$1', [req.uid])).rows[0];
+    if (!u) return res.status(401).json({ erro: 'Sessão inválida.' });
+    await q('INSERT INTO comentarios(user_id,apelido,texto,foto) VALUES($1,$2,$3,$4)', [req.uid, u.apelido, texto, foto || null]);
+    res.json({ ok: true });
+  }));
+  app.get('/comentarios', wrap(async (_req, res) => {
+    const r = (await q("SELECT id, apelido, texto, (foto IS NOT NULL) AS tem_foto, criado FROM comentarios WHERE status='aprovado' ORDER BY criado DESC LIMIT 20")).rows;
+    res.set('Cache-Control', 'public, max-age=60');
+    res.json(r.map((c) => ({ id: c.id, apelido: c.apelido, texto: c.texto, foto: c.tem_foto, data: c.criado })));
+  }));
+  app.get('/comentarios/:id/foto', wrap(async (req, res) => {
+    const r = (await q("SELECT foto FROM comentarios WHERE id=$1 AND status='aprovado' AND foto IS NOT NULL", [parseInt(req.params.id, 10) || 0])).rows[0];
+    if (!r) return res.status(404).end();
+    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
+    res.send(Buffer.from(r.foto.split(',')[1], 'base64'));
+  }));
+  app.get('/meus-comentarios', authMembro, wrap(async (req, res) => {
+    const r = (await q('SELECT id, texto, status, criado, (foto IS NOT NULL) AS tem_foto FROM comentarios WHERE user_id=$1 ORDER BY criado DESC LIMIT 20', [req.uid])).rows;
+    res.json(r.map((c) => ({ id: c.id, texto: c.texto, status: c.status, foto: c.tem_foto, data: c.criado })));
+  }));
+  app.get('/admin/comentarios', authAdmin, wrap(async (_req, res) => {
+    const r = (await q("SELECT id, apelido, texto, foto, status, criado FROM comentarios WHERE status IN ('pendente','aprovado') ORDER BY (status='pendente') DESC, criado DESC LIMIT 60")).rows;
+    res.json(r);
+  }));
+  app.post('/admin/comentarios/:id', authAdmin, wrap(async (req, res) => {
+    const id = parseInt(req.params.id, 10) || 0, ac = String((req.body && req.body.acao) || '');
+    if (ac === 'aprovar') await q("UPDATE comentarios SET status='aprovado' WHERE id=$1", [id]);
+    else if (ac === 'rejeitar') await q("UPDATE comentarios SET status='rejeitado', foto=NULL WHERE id=$1", [id]);
+    else if (ac === 'apagar') await q('DELETE FROM comentarios WHERE id=$1', [id]);
+    else return res.status(400).json({ erro: 'Ação inválida.' });
+    await log('admin', 'Comentário #' + id + ': ' + ac);
+    res.json({ ok: true });
+  }));
+
   /* =================== ADMIN =================== */
   app.post('/admin/login', limiteLogin, wrap(async (req, res) => {
     const b = req.body || {};
@@ -673,6 +718,7 @@ if (require.main === module) {
   pool.query(fs.readFileSync(__dirname + '/schema.sql', 'utf8'))
     .then(() => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo'"))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_musica BOOLEAN DEFAULT false'))
+    .then(() => pool.query("CREATE TABLE IF NOT EXISTS comentarios(id SERIAL PRIMARY KEY, user_id INT, apelido TEXT, texto TEXT, foto TEXT, status TEXT NOT NULL DEFAULT 'pendente', criado TIMESTAMPTZ NOT NULL DEFAULT now())"))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT')) // garante a coluna do plano mesmo sem o schema.sql novo
     .then(() => {
     const { app } = criarApp(pool);
