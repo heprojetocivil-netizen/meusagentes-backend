@@ -567,7 +567,7 @@ REGRAS: nunca peça telefone completo, senha ou dados de cartão. Não prometa r
   app.get('/comentarios/:id/foto', wrap(async (req, res) => {
     const r = (await q("SELECT foto FROM comentarios WHERE id=$1 AND status='aprovado' AND foto IS NOT NULL", [parseInt(req.params.id, 10) || 0])).rows[0];
     if (!r) return res.status(404).end();
-    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400' });
+    res.set({ 'Content-Type': 'image/jpeg', 'Cache-Control': 'public, max-age=86400', 'Cross-Origin-Resource-Policy': 'cross-origin' });
     res.send(Buffer.from(r.foto.split(',')[1], 'base64'));
   }));
   app.get('/meus-comentarios', authMembro, wrap(async (req, res) => {
