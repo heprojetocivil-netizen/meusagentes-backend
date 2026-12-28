@@ -355,7 +355,7 @@ function criarApp(pool) {
   /* Perfil do quiz guardado na conta (para aparecer em qualquer aparelho). Só aceita campos conhecidos e texto sem tags. */
   function limpaQuiz(z) {
     if (!z || typeof z !== 'object') return null;
-    const TEMAS = ['renda', 'tempo', 'sobre', 'carr', 'tec', 'org', 'online'];
+    const TEMAS = ['renda', 'tempo', 'sobre', 'carr', 'tec', 'org', 'online', 'emo'];
     const t = (s, n) => String(s == null ? '' : s).replace(/[<>]/g, '').slice(0, n);
     const o = {};
     if (TEMAS.includes(z.c1)) o.c1 = z.c1;
