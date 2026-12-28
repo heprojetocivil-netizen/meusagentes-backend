@@ -361,6 +361,7 @@ function criarApp(pool) {
     if (TEMAS.includes(z.c1)) o.c1 = z.c1;
     if (Array.isArray(z.ag)) o.ag = z.ag.slice(0, 6).map((k) => t(k, 24)).filter(Boolean);
     if (Number.isInteger(z.av) && z.av >= 0 && z.av <= 7) o.av = z.av;
+    if (z.sx === 'f' || z.sx === 'm') o.sx = z.sx;
     if (z.pn) o.pn = t(z.pn, 80);
     if (z.ps) o.ps = t(z.ps, 400);
     if (Array.isArray(z.r)) o.r = z.r.slice(0, 12).map((k) => t(k, 12));
