@@ -363,7 +363,8 @@ function criarApp(pool) {
     if (Number.isInteger(z.av) && z.av >= 0 && z.av <= 7) o.av = z.av;
     if (z.pn) o.pn = t(z.pn, 80);
     if (z.ps) o.ps = t(z.ps, 400);
-    if (typeof z.pd === 'string' && z.pd.length <= 3000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
+    if (Array.isArray(z.r)) o.r = z.r.slice(0, 12).map((k) => t(k, 12));
+    if (typeof z.pd === 'string' && z.pd.length <= 8000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
   app.get('/versao', (req, res) => res.json({ versao: 'quiz-na-conta-1', quizNaConta: true }));
