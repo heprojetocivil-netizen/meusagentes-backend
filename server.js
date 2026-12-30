@@ -370,7 +370,7 @@ function criarApp(pool) {
     if (!r.rows.length) return; // já processado
     const p = r.rows[0];
     await log('sistema', 'Super Agente: pedido #' + id + ' pago (' + p.email + ')');
-    const enviado = await enviarEmail(p.email, 'Seu acesso ao Super Agente IA', textoAcessoSuper(p.nome));
+    const enviado = /@/.test(p.email || '') ? await enviarEmail(p.email, 'Seu acesso ao Super Agente IA', textoAcessoSuper(p.nome)) : false;
     if (enviado) await q('UPDATE super_pedidos SET email_enviado=true WHERE id=$1', [id]);
   }
   const limiteSuperCompra = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas tentativas. Tente mais tarde.' } });
@@ -378,13 +378,17 @@ function criarApp(pool) {
   const limiteSuperReenvio = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitos pedidos de reenvio. Tente mais tarde.' } });
   app.post('/super/comprar', limiteSuperCompra, wrap(async (req, res) => {
     const b = req.body || {};
-    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 80);
-    const email = String(b.email || '').trim().toLowerCase();
-    if (nome.length < 2) return res.status(400).json({ erro: 'Digite seu nome.' });
-    if (!emailOk(email)) return res.status(400).json({ erro: 'Digite um e-mail válido.' });
+    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40);
+    const senha = String(b.senha || '');
+    if (nome.length < 3) return res.status(400).json({ erro: 'Digite seu nome (mínimo 3 letras).' });
+    if (senha.length < 6 || senha.length > 72) return res.status(400).json({ erro: 'Crie uma senha de 6 a 72 caracteres.' });
     if (!b.aceite) return res.status(400).json({ erro: 'Marque que você concorda com os Termos e a Privacidade.' });
+    const ja = await q("SELECT 1 FROM super_pedidos WHERE usuario=$1 AND status='pago' LIMIT 1", [nome.toLowerCase()]);
+    if (ja.rows.length) return res.status(409).json({ erro: 'Esse nome já está em uso. Escolha outro (por exemplo, acrescente seu sobrenome ou um número).' });
     const token = crypto.randomBytes(16).toString('hex');
-    const ped = (await q('INSERT INTO super_pedidos(nome,email,token) VALUES($1,$2,$3) RETURNING *', [nome, email, token])).rows[0];
+    const hash = await bcrypt.hash(senha, 10);
+    const ped = (await q('INSERT INTO super_pedidos(nome,email,token,senha_hash,usuario) VALUES($1,$2,$3,$4,$5) RETURNING *', [nome, '', token, hash, nome.toLowerCase()])).rows[0];
+    ped.email = 'superagente' + ped.id + '@meusagentesia.com.br'; // só para o Mercado Pago; o cliente digita o e-mail dele lá
     let url;
     try { url = await criarCheckoutSuper(ped); } catch (e) { console.error('super checkout', e.message); return res.status(502).json({ erro: 'Não foi possível abrir o pagamento agora. Tente novamente em instantes.' }); }
     res.json({ url });
@@ -396,6 +400,20 @@ function criarApp(pool) {
     if (!p) return res.json({ status: 'invalido' });
     if (p.status === 'pago') return res.json({ status: 'pago', nome: p.nome, link: CFG.linkSuper });
     res.json({ status: p.status });
+  }));
+  const limiteSuperLogin = rateLimit({ windowMs: 15 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas tentativas. Aguarde alguns minutos.' } });
+  app.post('/super/login', limiteSuperLogin, wrap(async (req, res) => {
+    const b = req.body || {};
+    const usuario = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 40).toLowerCase();
+    const senha = String(b.senha || '').slice(0, 72);
+    const ruim = () => res.status(401).json({ erro: 'Nome ou senha incorretos, ou compra ainda não aprovada.' });
+    if (usuario.length < 3 || !senha) return ruim();
+    const ps = (await q("SELECT token, nome, senha_hash FROM super_pedidos WHERE usuario=$1 AND status='pago' AND senha_hash IS NOT NULL ORDER BY id DESC LIMIT 20", [usuario])).rows;
+    for (const p of ps) {
+      if (await bcrypt.compare(senha, p.senha_hash)) return res.json({ token: p.token, nome: p.nome, link: CFG.linkSuper });
+    }
+    if (!ps.length) await bcrypt.compare(senha, '$2a$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234'); // tempo parecido quando o nome não existe
+    return ruim();
   }));
   app.post('/super/reenviar', limiteSuperReenvio, wrap(async (req, res) => {
     const email = String((req.body && req.body.email) || '').trim().toLowerCase();
@@ -464,7 +482,7 @@ function criarApp(pool) {
     if (typeof z.pd === 'string' && z.pd.length <= 8000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
-  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-1', quizNaConta: true, superAgente: true }));
+  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-4', quizNaConta: true, superAgente: true }));
   // Abre a janela do bônus: o prazo é contado e conferido aqui no servidor (não dá para burlar mexendo no relógio do celular).
   app.post('/oferta/inicio', wrap(async (req, res) => {
     const MIN = 10;
@@ -835,6 +853,9 @@ if (require.main === module) {
     .then(() => pool.query('CREATE TABLE IF NOT EXISTS eventos(id SERIAL PRIMARY KEY, sid TEXT NOT NULL, etapa TEXT NOT NULL, criado TIMESTAMPTZ NOT NULL DEFAULT now())'))
     .then(() => pool.query('CREATE INDEX IF NOT EXISTS eventos_criado_idx ON eventos(criado)'))
     .then(() => pool.query("CREATE TABLE IF NOT EXISTS super_pedidos(id SERIAL PRIMARY KEY, nome TEXT NOT NULL, email TEXT NOT NULL, token TEXT UNIQUE NOT NULL, status TEXT NOT NULL DEFAULT 'pendente', mp_ref TEXT, valor NUMERIC(10,2), email_enviado BOOLEAN DEFAULT false, criado TIMESTAMPTZ NOT NULL DEFAULT now(), pago_em TIMESTAMPTZ)"))
+    .then(() => pool.query('ALTER TABLE super_pedidos ADD COLUMN IF NOT EXISTS senha_hash TEXT'))
+    .then(() => pool.query('ALTER TABLE super_pedidos ADD COLUMN IF NOT EXISTS usuario TEXT'))
+    .then(() => pool.query('CREATE INDEX IF NOT EXISTS super_pedidos_usuario_idx ON super_pedidos(usuario)'))
     .then(() => pool.query('CREATE INDEX IF NOT EXISTS super_pedidos_email_idx ON super_pedidos(email)'))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT')) // garante a coluna do plano mesmo sem o schema.sql novo
     .then(() => {
