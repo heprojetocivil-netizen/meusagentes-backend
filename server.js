@@ -545,6 +545,24 @@ REGRAS: nunca peça telefone completo, senha ou dados de cartão. Não prometa r
   }));
 
 
+
+  /* =================== FUNIL (contagem anônima de etapas) =================== */
+  const ETAPAS = ['home', 'inicio', 'q1', 'q2', 'q3', 'q4', 'q5', 'q6', 'q7', 'q8', 'q9', 'q10', 'cadastro', 'diagnostico', 'oferta', 'compra', 'portal'];
+  const limiteEvento = rateLimit({ windowMs: 60 * 1000, max: 120, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitos eventos.' } });
+  app.post('/evento', limiteEvento, wrap(async (req, res) => {
+    const et = String((req.body && req.body.etapa) || ''), sid = String((req.body && req.body.sid) || '');
+    if (!ETAPAS.includes(et) || !/^[a-z0-9]{8,32}$/.test(sid)) return res.status(204).end();
+    await q('INSERT INTO eventos(sid, etapa) VALUES($1,$2)', [sid, et]);
+    res.status(204).end();
+  }));
+  app.get('/admin/funil', authAdmin, wrap(async (req, res) => {
+    const dias = Math.min(Math.max(parseInt(req.query.dias, 10) || 7, 1), 365);
+    const r = (await q("SELECT etapa, COUNT(DISTINCT sid)::int n FROM eventos WHERE criado > now() - ($1::int * interval '1 day') GROUP BY etapa", [dias])).rows;
+    const out = {}; ETAPAS.forEach((e) => { out[e] = 0; }); r.forEach((o) => { out[o.etapa] = o.n; });
+    const pagos = (await q("SELECT COUNT(*)::int n FROM users WHERE status='ativo' AND criado_em > now() - ($1::int * interval '1 day')", [dias])).rows[0].n;
+    res.json({ dias, etapas: out, pagos });
+  }));
+
   /* =================== COMENTÁRIOS (com moderação) =================== */
   const limiteComent = rateLimit({ windowMs: 60 * 60 * 1000, max: 10, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitos envios. Tente mais tarde.' } });
   app.post('/comentarios', limiteComent, authMembro, wrap(async (req, res) => {
@@ -719,6 +737,8 @@ if (require.main === module) {
     .then(() => pool.query("ALTER TABLE users ADD COLUMN IF NOT EXISTS plano TEXT NOT NULL DEFAULT 'completo'"))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_musica BOOLEAN DEFAULT false'))
     .then(() => pool.query("CREATE TABLE IF NOT EXISTS comentarios(id SERIAL PRIMARY KEY, user_id INT, apelido TEXT, texto TEXT, foto TEXT, status TEXT NOT NULL DEFAULT 'pendente', criado TIMESTAMPTZ NOT NULL DEFAULT now())"))
+    .then(() => pool.query('CREATE TABLE IF NOT EXISTS eventos(id SERIAL PRIMARY KEY, sid TEXT NOT NULL, etapa TEXT NOT NULL, criado TIMESTAMPTZ NOT NULL DEFAULT now())'))
+    .then(() => pool.query('CREATE INDEX IF NOT EXISTS eventos_criado_idx ON eventos(criado)'))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT')) // garante a coluna do plano mesmo sem o schema.sql novo
     .then(() => {
     const { app } = criarApp(pool);

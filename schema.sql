@@ -79,3 +79,6 @@ ALTER TABLE chamados ADD COLUMN IF NOT EXISTS por_ia BOOLEAN NOT NULL DEFAULT fa
 ALTER TABLE users ADD COLUMN IF NOT EXISTS bonus_musica BOOLEAN DEFAULT false;  -- bônus de músicas (oferta de tempo limitado)
 
 CREATE TABLE IF NOT EXISTS comentarios(id SERIAL PRIMARY KEY, user_id INT, apelido TEXT, texto TEXT, foto TEXT, status TEXT NOT NULL DEFAULT 'pendente', criado TIMESTAMPTZ NOT NULL DEFAULT now());
+
+CREATE TABLE IF NOT EXISTS eventos(id SERIAL PRIMARY KEY, sid TEXT NOT NULL, etapa TEXT NOT NULL, criado TIMESTAMPTZ NOT NULL DEFAULT now());
+CREATE INDEX IF NOT EXISTS eventos_criado_idx ON eventos(criado);
