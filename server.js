@@ -28,6 +28,8 @@ const CFG = {
   comissaoUpgrade: 7,    // completa os R$ 10 do combo para quem indicou (já recebeu R$ 3 na venda do plano básico)
   comissao: 10,          // venda do combo completo (R$ 19,90)
   comissaoBasico: 3,     // venda do plano Agentes + Painel (R$ 7)
+  precoSuper: parseFloat(process.env.SUPER_PRECO || '7.00'),     // página /superagente.html (venda avulsa do Super Agente)
+  linkSuper: process.env.SUPER_LINK || 'https://udhkefu3wpbckbbkrvqd5z.streamlit.app/',
   minSaque: 200,
   garantiaDias: 7,
   publicUrl: (process.env.PUBLIC_URL || '').replace(/\/$/, ''), // URL deste servidor (para o webhook)
@@ -272,6 +274,7 @@ function criarApp(pool) {
   async function processarPagamento(mpPaymentId) {
     const pg = await mp('/v1/payments/' + encodeURIComponent(mpPaymentId));
     const refExt = String(pg.external_reference || ''), ehUp = refExt[0] === 'U';
+    if (refExt[0] === 'S') return processarSuper(refExt.slice(1), String(pg.id), pg.status === 'approved', pg.status === 'refunded' || pg.status === 'charged_back', Number(pg.transaction_amount));
     const userId = parseInt(ehUp ? refExt.slice(1) : refExt, 10);
     if (!userId) return;
     if (pg.status === 'approved') {
@@ -289,13 +292,14 @@ function criarApp(pool) {
   async function processarPedido(orderId) {
     const o = await mp('/v1/orders/' + encodeURIComponent(orderId));
     const refExt = String(o.external_reference || ''), ehUp = refExt[0] === 'U';
-    const userId = parseInt(ehUp ? refExt.slice(1) : refExt, 10);
-    if (!userId) return;
     const t = o.transactions || {};
     const pags = t.payments || [];
     const pag = pags.find((p) => p.status === 'processed') || pags[0];
     const chave = String((pag && pag.id) || o.id);
     const refund = (t.refunds || []).some((r) => r.status === 'processed') || (t.chargebacks || []).length > 0;
+    if (refExt[0] === 'S') return processarSuper(refExt.slice(1), chave, o.status === 'processed' && !!pag && pag.status === 'processed', refund, Number((pag && (pag.paid_amount || pag.amount)) || o.total_paid_amount || 0));
+    const userId = parseInt(ehUp ? refExt.slice(1) : refExt, 10);
+    if (!userId) return;
     if (refund) {
       const r = await estornar(chave);
       if (r.ok) await log('sistema', 'Pedido ' + o.id + ' estornado');
@@ -310,6 +314,97 @@ function criarApp(pool) {
       if (r.ok) await log('sistema', 'Pedido aprovado: conta #' + userId + ' ativada');
     }
   }
+
+
+  /* =================== SUPER AGENTE (venda avulsa, sem conta) =================== */
+  const emailOk = (s) => /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/.test(s) && s.length <= 254;
+  function enviarEmail(para, assunto, texto) {
+    if (!process.env.RESEND_API_KEY) return Promise.resolve(false);
+    return fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + process.env.RESEND_API_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ from: process.env.MAIL_FROM || 'MeusAgentes IA <onboarding@resend.dev>', to: [para], subject: assunto, text: texto }),
+    }).then((r) => r.ok).catch(() => false);
+  }
+  function textoAcessoSuper(nome) {
+    return 'Olá, ' + nome + '!\n\nSeu pagamento foi aprovado. Seu acesso ao Super Agente IA:\n\n' + CFG.linkSuper + '\n\nGuarde este e-mail. Se precisar de ajuda, responda a esta mensagem ou escreva para ' + (process.env.SAC_EMAIL || 'sac@meusagentesia.com.br') + '.\n\nGarantia de 7 dias: se não gostar, peça o reembolso nesse prazo.\n\nMeusAgentes IA';
+  }
+  async function criarCheckoutSuper(ped) {
+    const preco = CFG.precoSuper.toFixed(2);
+    const titulo = 'Super Agente IA — +20 agentes (pagamento único)';
+    const ref = 'S' + ped.id;
+    const ok = CFG.site + '/superagente.html?p=' + ped.token;
+    if (CFG.mpModo === 'preferences') {
+      const pref = await mp('/checkout/preferences', { method: 'POST', body: JSON.stringify({
+        items: [{ title: titulo, quantity: 1, currency_id: 'BRL', unit_price: CFG.precoSuper }],
+        payer: { email: ped.email }, external_reference: ref,
+        back_urls: { success: ok, pending: ok, failure: CFG.site + '/superagente.html?falhou=1' },
+        auto_return: 'approved',
+        notification_url: CFG.publicUrl ? CFG.publicUrl + '/webhook/mercadopago' : undefined,
+        statement_descriptor: 'MEUSAGENTESIA',
+      }) });
+      return pref.init_point;
+    }
+    const body = {
+      type: 'online', processing_mode: 'manual', total_amount: preco, external_reference: ref,
+      payer: { email: ped.email },
+      items: [{ title: titulo, unit_price: preco, quantity: 1 }],
+      config: { online: { success_url: ok, pending_url: ok, failure_url: CFG.site + '/superagente.html?falhou=1', auto_return: 'approved' } },
+    };
+    const o = await mp('/v1/orders', { method: 'POST', headers: { Authorization: 'Bearer ' + CFG.mpToken, 'Content-Type': 'application/json', 'X-Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify(body) });
+    if (!o.checkout_url) throw new Error('Mercado Pago: resposta sem checkout_url');
+    return o.checkout_url;
+  }
+  // Chamado pelo aviso do Mercado Pago (sempre confirmado direto na API do MP, nunca pelo corpo do aviso)
+  async function processarSuper(idStr, chave, aprovado, estornado, valor) {
+    const id = parseInt(idStr, 10);
+    if (!id) return;
+    if (estornado) {
+      const r = await q("UPDATE super_pedidos SET status='estornado' WHERE id=$1 AND status='pago' RETURNING id", [id]);
+      if (r.rows.length) await log('sistema', 'Super Agente: pedido #' + id + ' estornado');
+      return;
+    }
+    if (!aprovado) return;
+    if (valor + 0.001 < CFG.precoSuper) { await log('sistema', 'Super Agente: pedido #' + id + ' com valor abaixo do preço — ignorado'); return; }
+    const r = await q("UPDATE super_pedidos SET status='pago', pago_em=now(), mp_ref=$2, valor=$3 WHERE id=$1 AND status<>'pago' RETURNING *", [id, String(chave), valor]);
+    if (!r.rows.length) return; // já processado
+    const p = r.rows[0];
+    await log('sistema', 'Super Agente: pedido #' + id + ' pago (' + p.email + ')');
+    const enviado = await enviarEmail(p.email, 'Seu acesso ao Super Agente IA', textoAcessoSuper(p.nome));
+    if (enviado) await q('UPDATE super_pedidos SET email_enviado=true WHERE id=$1', [id]);
+  }
+  const limiteSuperCompra = rateLimit({ windowMs: 60 * 60 * 1000, max: 20, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitas tentativas. Tente mais tarde.' } });
+  const limiteSuperStatus = rateLimit({ windowMs: 60 * 1000, max: 60, standardHeaders: true, legacyHeaders: false, message: { erro: 'Aguarde um instante.' } });
+  const limiteSuperReenvio = rateLimit({ windowMs: 60 * 60 * 1000, max: 5, standardHeaders: true, legacyHeaders: false, message: { erro: 'Muitos pedidos de reenvio. Tente mais tarde.' } });
+  app.post('/super/comprar', limiteSuperCompra, wrap(async (req, res) => {
+    const b = req.body || {};
+    const nome = String(b.nome || '').trim().replace(/\s+/g, ' ').slice(0, 80);
+    const email = String(b.email || '').trim().toLowerCase();
+    if (nome.length < 2) return res.status(400).json({ erro: 'Digite seu nome.' });
+    if (!emailOk(email)) return res.status(400).json({ erro: 'Digite um e-mail válido.' });
+    if (!b.aceite) return res.status(400).json({ erro: 'Marque que você concorda com os Termos e a Privacidade.' });
+    const token = crypto.randomBytes(16).toString('hex');
+    const ped = (await q('INSERT INTO super_pedidos(nome,email,token) VALUES($1,$2,$3) RETURNING *', [nome, email, token])).rows[0];
+    let url;
+    try { url = await criarCheckoutSuper(ped); } catch (e) { console.error('super checkout', e.message); return res.status(502).json({ erro: 'Não foi possível abrir o pagamento agora. Tente novamente em instantes.' }); }
+    res.json({ url });
+  }));
+  app.get('/super/status', limiteSuperStatus, wrap(async (req, res) => {
+    const t = String(req.query.p || '');
+    if (!/^[a-f0-9]{32}$/.test(t)) return res.json({ status: 'invalido' });
+    const p = (await q('SELECT status, nome FROM super_pedidos WHERE token=$1', [t])).rows[0];
+    if (!p) return res.json({ status: 'invalido' });
+    if (p.status === 'pago') return res.json({ status: 'pago', nome: p.nome, link: CFG.linkSuper });
+    res.json({ status: p.status });
+  }));
+  app.post('/super/reenviar', limiteSuperReenvio, wrap(async (req, res) => {
+    const email = String((req.body && req.body.email) || '').trim().toLowerCase();
+    if (emailOk(email)) {
+      const p = (await q("SELECT nome FROM super_pedidos WHERE email=$1 AND status='pago' ORDER BY id DESC LIMIT 1", [email])).rows[0];
+      if (p) await enviarEmail(email, 'Seu acesso ao Super Agente IA', textoAcessoSuper(p.nome));
+    }
+    res.json({ ok: true }); // resposta igual exista ou não, para não revelar quem comprou
+  }));
 
   /* =================== ROTAS PÚBLICAS =================== */
   app.get('/', (_req, res) => res.json({ ok: true }));
@@ -369,7 +464,7 @@ function criarApp(pool) {
     if (typeof z.pd === 'string' && z.pd.length <= 8000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
-  app.get('/versao', (req, res) => res.json({ versao: 'quiz-na-conta-1', quizNaConta: true }));
+  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-1', quizNaConta: true, superAgente: true }));
   // Abre a janela do bônus: o prazo é contado e conferido aqui no servidor (não dá para burlar mexendo no relógio do celular).
   app.post('/oferta/inicio', wrap(async (req, res) => {
     const MIN = 10;
@@ -739,6 +834,8 @@ if (require.main === module) {
     .then(() => pool.query("CREATE TABLE IF NOT EXISTS comentarios(id SERIAL PRIMARY KEY, user_id INT, apelido TEXT, texto TEXT, foto TEXT, status TEXT NOT NULL DEFAULT 'pendente', criado TIMESTAMPTZ NOT NULL DEFAULT now())"))
     .then(() => pool.query('CREATE TABLE IF NOT EXISTS eventos(id SERIAL PRIMARY KEY, sid TEXT NOT NULL, etapa TEXT NOT NULL, criado TIMESTAMPTZ NOT NULL DEFAULT now())'))
     .then(() => pool.query('CREATE INDEX IF NOT EXISTS eventos_criado_idx ON eventos(criado)'))
+    .then(() => pool.query("CREATE TABLE IF NOT EXISTS super_pedidos(id SERIAL PRIMARY KEY, nome TEXT NOT NULL, email TEXT NOT NULL, token TEXT UNIQUE NOT NULL, status TEXT NOT NULL DEFAULT 'pendente', mp_ref TEXT, valor NUMERIC(10,2), email_enviado BOOLEAN DEFAULT false, criado TIMESTAMPTZ NOT NULL DEFAULT now(), pago_em TIMESTAMPTZ)"))
+    .then(() => pool.query('CREATE INDEX IF NOT EXISTS super_pedidos_email_idx ON super_pedidos(email)'))
     .then(() => pool.query('ALTER TABLE users ADD COLUMN IF NOT EXISTS quiz TEXT')) // garante a coluna do plano mesmo sem o schema.sql novo
     .then(() => {
     const { app } = criarApp(pool);
