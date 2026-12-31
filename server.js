@@ -28,6 +28,8 @@ const CFG = {
   comissaoUpgrade: 7,    // completa os R$ 10 do combo para quem indicou (já recebeu R$ 3 na venda do plano básico)
   comissao: 10,          // venda do combo completo (R$ 19,90)
   comissaoBasico: 3,     // venda do plano Agentes + Painel (R$ 7)
+  precoCheio: parseFloat(process.env.PRECO_CHEIO || '97.00'),     // home: preço depois que o contador de 10 min zera
+  precoSuperCheio: parseFloat(process.env.SUPER_PRECO_CHEIO || '47.00'), // superagente: idem
   precoSuper: parseFloat(process.env.SUPER_PRECO || '7.00'),     // página /superagente.html (venda avulsa do Super Agente)
   linkSuper: process.env.SUPER_LINK || 'https://udhkefu3wpbckbbkrvqd5z.streamlit.app/',
   minSaque: 200,
@@ -152,10 +154,10 @@ function criarApp(pool) {
   }
   const precoDoPlano = (plano) => (plano === 'basico' ? CFG.precoBasico : CFG.preco);
   const tituloDoPlano = (plano) => (plano === 'basico' ? 'MeusAgentes IA — Agentes + Jogos + Painel de Afiliados (vitalício)' : 'MeusAgentes IA — Combo completo (vitalício)');
-  async function criarCheckout(user, up) {
-    if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user, up);
+  async function criarCheckout(user, up, valorFixo) {
+    if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user, up, valorFixo);
     // API de Orders (Checkout Pro). O aviso de pagamento é configurado no painel do Mercado Pago (Webhooks → evento "Order").
-    const preco = (up ? CFG.precoUpgrade : precoDoPlano(user.plano)).toFixed(2);
+    const preco = (up ? CFG.precoUpgrade : (valorFixo || precoDoPlano(user.plano))).toFixed(2);
     const body = {
       type: 'online',
       processing_mode: 'manual',
@@ -174,11 +176,11 @@ function criarApp(pool) {
     if (!o.checkout_url) throw new Error('Mercado Pago: resposta sem checkout_url');
     return o.checkout_url;
   }
-  async function criarCheckoutPreferences(user, up) {
+  async function criarCheckoutPreferences(user, up, valorFixo) {
     const pref = await mp('/checkout/preferences', {
       method: 'POST',
       body: JSON.stringify({
-        items: [{ title: up ? 'MeusAgentes IA — Upgrade para o Combo completo' : tituloDoPlano(user.plano), quantity: 1, currency_id: 'BRL', unit_price: up ? CFG.precoUpgrade : precoDoPlano(user.plano) }],
+        items: [{ title: up ? 'MeusAgentes IA — Upgrade para o Combo completo' : tituloDoPlano(user.plano), quantity: 1, currency_id: 'BRL', unit_price: up ? CFG.precoUpgrade : (valorFixo || precoDoPlano(user.plano)) }],
         external_reference: (up ? 'U' : '') + String(user.id),
         back_urls: { success: CFG.site + (up ? '/index-socio.html?upgrade=1' : '/ma_membro.html?pago=1'), pending: CFG.site + (up ? '/index-socio.html?upgrade=pendente' : '/ma_membro.html?pago=pendente'), failure: CFG.site + '/?pagamento=falhou' },
         auto_return: 'approved',
@@ -329,14 +331,15 @@ function criarApp(pool) {
   function textoAcessoSuper(nome) {
     return 'Olá, ' + nome + '!\n\nSeu pagamento foi aprovado. Seu acesso ao Super Agente IA:\n\n' + CFG.linkSuper + '\n\nGuarde este e-mail. Se precisar de ajuda, responda a esta mensagem ou escreva para ' + (process.env.SAC_EMAIL || 'sac@meusagentesia.com.br') + '.\n\nGarantia de 7 dias: se não gostar, peça o reembolso nesse prazo.\n\nMeusAgentes IA';
   }
-  async function criarCheckoutSuper(ped) {
-    const preco = CFG.precoSuper.toFixed(2);
+  async function criarCheckoutSuper(ped, valorFixo) {
+    const vSuper = valorFixo || CFG.precoSuper;
+    const preco = vSuper.toFixed(2);
     const titulo = 'Super Agente IA — +20 agentes (pagamento único)';
     const ref = 'S' + ped.id;
     const ok = CFG.site + '/superagente.html?p=' + ped.token;
     if (CFG.mpModo === 'preferences') {
       const pref = await mp('/checkout/preferences', { method: 'POST', body: JSON.stringify({
-        items: [{ title: titulo, quantity: 1, currency_id: 'BRL', unit_price: CFG.precoSuper }],
+        items: [{ title: titulo, quantity: 1, currency_id: 'BRL', unit_price: vSuper }],
         payer: { email: ped.email }, external_reference: ref,
         back_urls: { success: ok, pending: ok, failure: CFG.site + '/superagente.html?falhou=1' },
         auto_return: 'approved',
@@ -390,8 +393,9 @@ function criarApp(pool) {
     const ped = (await q('INSERT INTO super_pedidos(nome,email,token,senha_hash,usuario) VALUES($1,$2,$3,$4,$5) RETURNING *', [nome, '', token, hash, nome.toLowerCase()])).rows[0];
     ped.email = 'superagente' + ped.id + '@meusagentesia.com.br'; // só para o Mercado Pago; o cliente digita o e-mail dele lá
     let url;
-    try { url = await criarCheckoutSuper(ped); } catch (e) { console.error('super checkout', e.message); return res.status(502).json({ erro: 'Não foi possível abrir o pagamento agora. Tente novamente em instantes.' }); }
-    res.json({ url });
+    const vS = b.modo === 'promo' ? (promoValida(b.precoToken) ? CFG.precoSuper : CFG.precoSuperCheio) : CFG.precoSuper;
+    try { url = await criarCheckoutSuper(ped, vS); } catch (e) { console.error('super checkout', e.message); return res.status(502).json({ erro: 'Não foi possível abrir o pagamento agora. Tente novamente em instantes.' }); }
+    res.json({ url, valor: vS });
   }));
   app.get('/super/status', limiteSuperStatus, wrap(async (req, res) => {
     const t = String(req.query.p || '');
@@ -482,8 +486,14 @@ function criarApp(pool) {
     if (typeof z.pd === 'string' && z.pd.length <= 8000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
-  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-4', quizNaConta: true, superAgente: true }));
+  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-5-contador', quizNaConta: true, superAgente: true }));
   // Abre a janela do bônus: o prazo é contado e conferido aqui no servidor (não dá para burlar mexendo no relógio do celular).
+  // Prazo real do preço promocional (home e superagente): 10 min contados e conferidos aqui no servidor.
+  app.post('/oferta/preco', wrap(async (req, res) => {
+    const MIN = 10;
+    res.json({ token: jwt.sign({ k: 'preco' }, CFG.jwt, { expiresIn: MIN * 60 }), restaMs: MIN * 60 * 1000 });
+  }));
+  const promoValida = (t) => { try { return jwt.verify(String(t || ''), CFG.jwt).k === 'preco'; } catch (e) { return false; } };
   app.post('/oferta/inicio', wrap(async (req, res) => {
     const MIN = 10;
     const token = jwt.sign({ k: 'bonus' }, CFG.jwt, { expiresIn: MIN * 60 });
@@ -522,8 +532,10 @@ function criarApp(pool) {
     try { const qz = limpaQuiz(b.quiz); if (qz) await q('UPDATE users SET quiz=$1 WHERE id=$2', [qz, user.id]); } catch (e) { console.error('quiz', e.message); }
     // Bônus de tempo limitado: só vale se o visitante clicou em ativar enquanto o prazo (10 min, emitido por este servidor) ainda estava valendo.
     try { if (b.ofertaToken && jwt.verify(String(b.ofertaToken), CFG.jwt).k === 'bonus') await q('UPDATE users SET bonus_musica=true WHERE id=$1', [user.id]); } catch (e) { /* prazo vencido ou token inválido: sem bônus */ }
-    const url = await criarCheckout(user);
-    res.json({ url, plano, valor: precoDoPlano(plano) });
+    // Home: dentro dos 10 min vale o preço promocional; depois, o preço cheio. Outras páginas (quiz) continuam no preço normal.
+    const valor = b.modo === 'home' ? (promoValida(b.precoToken) ? CFG.preco : CFG.precoCheio) : precoDoPlano(plano);
+    const url = await criarCheckout(user, false, valor);
+    res.json({ url, plano, valor });
   }));
 
   app.post('/login', limiteLogin, wrap(async (req, res) => {
