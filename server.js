@@ -1,7 +1,7 @@
 'use strict';
 /* MeusAgentes IA — backend (Railway)
    Fluxo: cadastro (apelido+senha) -> conta PENDENTE -> Mercado Pago -> webhook aprovado
-          -> conta ATIVA + código de afiliado + R$ 50 de bônus + comissão (R$ 10) para quem indicou.
+          -> conta ATIVA + código de afiliado + R$ 50 de bônus + comissão (R$ 5) para quem indicou.
    Os valores aparecem na hora, mas só podem ser sacadas 7 dias depois da compra (garantia). */
 
 const express = require('express');
@@ -26,7 +26,8 @@ const CFG = {
   bonus: 50,
   precoUpgrade: parseFloat(process.env.PRECO_UPGRADE || '12.90'), // quem tem o plano básico paga a diferença para o combo completo
   comissaoUpgrade: 7,    // completa os R$ 10 do combo para quem indicou (já recebeu R$ 3 na venda do plano básico)
-  comissao: 10,          // venda do combo completo (R$ 19,90)
+  comissao: 5,           // venda do combo completo: R$ 5 por indicação confirmada
+  precoPromo: parseFloat(process.env.PRECO_PROMO || '9.90'),      // home: preço de lançamento (30 min)
   comissaoBasico: 3,     // venda do plano Agentes + Painel (R$ 7)
   precoCheio: parseFloat(process.env.PRECO_CHEIO || '97.00'),     // home: preço depois que o contador de 10 min zera
   precoSuperCheio: parseFloat(process.env.SUPER_PRECO_CHEIO || '47.00'), // superagente: idem
@@ -153,6 +154,7 @@ function criarApp(pool) {
     return r.json();
   }
   const precoDoPlano = (plano) => (plano === 'basico' ? CFG.precoBasico : CFG.preco);
+  const precoMinimo = (plano) => Math.min(precoDoPlano(plano), CFG.precoPromo); // aceita o preço promocional também
   const tituloDoPlano = (plano) => (plano === 'basico' ? 'MeusAgentes IA — Agentes + Jogos + Painel de Afiliados (vitalício)' : 'MeusAgentes IA — Combo completo (vitalício)');
   async function criarCheckout(user, up, valorFixo) {
     if (CFG.mpModo === 'preferences') return criarCheckoutPreferences(user, up, valorFixo);
@@ -281,7 +283,7 @@ function criarApp(pool) {
     if (!userId) return;
     if (pg.status === 'approved') {
       const plano = ((await q('SELECT plano FROM users WHERE id=$1', [userId])).rows[0] || {}).plano;
-      if (Number(pg.transaction_amount) + 0.001 < (ehUp ? CFG.precoUpgrade : precoDoPlano(plano))) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
+      if (Number(pg.transaction_amount) + 0.001 < (ehUp ? CFG.precoUpgrade : precoMinimo(plano))) { await log('sistema', 'Pagamento ' + mpPaymentId + ' com valor abaixo do preço — ignorado'); return; }
       const r = ehUp ? await ativarUpgrade(userId, pg.id, Number(pg.transaction_amount)) : await ativar(userId, pg.id, Number(pg.transaction_amount), pg.payer && pg.payer.email);
       if (r.ok) await log('sistema', 'Pagamento aprovado: conta #' + userId + ' ativada');
     } else if (pg.status === 'refunded' || pg.status === 'charged_back') {
@@ -310,7 +312,7 @@ function criarApp(pool) {
     if (o.status === 'processed' && pag && pag.status === 'processed') {
       const pago = Number(pag.paid_amount || pag.amount || o.total_paid_amount || 0);
       const plano = ((await q('SELECT plano FROM users WHERE id=$1', [userId])).rows[0] || {}).plano;
-      if (pago + 0.001 < (ehUp ? CFG.precoUpgrade : precoDoPlano(plano))) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
+      if (pago + 0.001 < (ehUp ? CFG.precoUpgrade : precoMinimo(plano))) { await log('sistema', 'Pedido ' + o.id + ' com valor abaixo do preço — ignorado'); return; }
       const email = o.payer && o.payer.email && !/@meusagentesia\.com\.br$/i.test(o.payer.email) ? o.payer.email : null;
       const r = ehUp ? await ativarUpgrade(userId, chave, pago) : await ativar(userId, chave, pago, email);
       if (r.ok) await log('sistema', 'Pedido aprovado: conta #' + userId + ' ativada');
@@ -486,7 +488,7 @@ function criarApp(pool) {
     if (typeof z.pd === 'string' && z.pd.length <= 8000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
-  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-6-30min', quizNaConta: true, superAgente: true }));
+  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-7-promo990', quizNaConta: true, superAgente: true }));
   // Abre a janela do bônus: o prazo é contado e conferido aqui no servidor (não dá para burlar mexendo no relógio do celular).
   // Prazo real do preço promocional (home e superagente): 10 min contados e conferidos aqui no servidor.
   app.post('/oferta/preco', wrap(async (req, res) => {
@@ -533,7 +535,7 @@ function criarApp(pool) {
     // Bônus de tempo limitado: só vale se o visitante clicou em ativar enquanto o prazo (10 min, emitido por este servidor) ainda estava valendo.
     try { if (b.ofertaToken && jwt.verify(String(b.ofertaToken), CFG.jwt).k === 'bonus') await q('UPDATE users SET bonus_musica=true WHERE id=$1', [user.id]); } catch (e) { /* prazo vencido ou token inválido: sem bônus */ }
     // Home: dentro dos 10 min vale o preço promocional; depois, o preço cheio. Outras páginas (quiz) continuam no preço normal.
-    const valor = b.modo === 'home' ? (promoValida(b.precoToken) ? CFG.preco : CFG.precoCheio) : precoDoPlano(plano);
+    const valor = b.modo === 'home' ? (promoValida(b.precoToken) ? CFG.precoPromo : CFG.precoCheio) : precoDoPlano(plano);
     const url = await criarCheckout(user, false, valor);
     res.json({ url, plano, valor });
   }));
@@ -645,7 +647,7 @@ function criarApp(pool) {
 FATOS REAIS (use só estes, nunca invente):
 - Acesso vitalício por pagamento único: R$ ${CFG.precoBasico.toFixed(2).replace('.', ',')} (23 agentes + painel de afiliado, para quem entra direto no site) ou R$ ${CFG.preco.toFixed(2).replace('.', ',')} (combo completo, para quem entra por link de afiliado), pago pelo Mercado Pago (Pix, cartão ou boleto). Na fatura aparece como MEUSAGENTESIA/Mercado Pago.
 - Login: apelido + senha, na página de membro. A sessão dura 30 dias; depois é só entrar de novo (o acesso não expira).
-- Afiliados: cada membro tem um link único. Cada venda confirmada rende R$ 10 (combo de R$ 19,90, preço único), liberados após 7 dias de garantia. A carteira começa com R$ 50. Saque mínimo: R$ 200, pedido na área do membro; depois do pedido a carteira volta a R$ 50. O pagamento é feito por Pix pela equipe em até 12 horas úteis.
+- Afiliados: cada membro tem um link único. Cada venda confirmada rende R$ 5, liberados após 7 dias de garantia. A carteira começa com R$ 50. Saque mínimo: R$ 200, pedido na área do membro; depois do pedido a carteira volta a R$ 50. O pagamento é feito por Pix pela equipe em até 12 horas úteis.
 - Telefone Premiado: R$100 por Pix toda semana; sorteio pela Loteria Federal no domingo; o número é os 4 últimos dígitos do telefone; quem ganhar manda "Ganhei!" no WhatsApp (31) 99331-1907 usando o mesmo celular; o telefone precisa estar no nome do dono há 30+ dias.
 - Serviços do menu ao vivo podem demorar ou falhar por instabilidade da fonte; orientar a recarregar a página e tentar de novo em alguns minutos.
 - A Casa dos Agentes de IA estreia em 1º de janeiro de 2027.
