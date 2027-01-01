@@ -486,11 +486,11 @@ function criarApp(pool) {
     if (typeof z.pd === 'string' && z.pd.length <= 8000 && /^(<span style="[^"<>]*">[^<>]*<\/span>)+$/.test(z.pd)) o.pd = z.pd;
     return Object.keys(o).length ? JSON.stringify(o) : null;
   }
-  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-5-contador', quizNaConta: true, superAgente: true }));
+  app.get('/versao', (req, res) => res.json({ versao: 'super-agente-6-30min', quizNaConta: true, superAgente: true }));
   // Abre a janela do bônus: o prazo é contado e conferido aqui no servidor (não dá para burlar mexendo no relógio do celular).
   // Prazo real do preço promocional (home e superagente): 10 min contados e conferidos aqui no servidor.
   app.post('/oferta/preco', wrap(async (req, res) => {
-    const MIN = 10;
+    const MIN = 30;
     res.json({ token: jwt.sign({ k: 'preco' }, CFG.jwt, { expiresIn: MIN * 60 }), restaMs: MIN * 60 * 1000 });
   }));
   const promoValida = (t) => { try { return jwt.verify(String(t || ''), CFG.jwt).k === 'preco'; } catch (e) { return false; } };
